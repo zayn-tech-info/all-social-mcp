@@ -11,11 +11,11 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "dev": "tsx src/index.ts"
+    "dev": "node --import tsx --env-file=../../.env src/index.ts"
   },
   "dependencies": {
+    "@socialmcp/mcp-server": "workspace:*",
     "@socialmcp/shared": "workspace:*",
     "commander": "^12.1.0"
   }
 }
-

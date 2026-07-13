@@ -19,6 +19,8 @@
     "check": "tsc -p tsconfig.json && node dist/check.js"
   },
   "dependencies": {
+    "@socialmcp/adapters": "workspace:*",
+    "@socialmcp/crypto": "workspace:*",
     "better-sqlite3": "^11.8.1",
     "drizzle-orm": "^0.38.3"
   },

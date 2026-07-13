@@ -3,6 +3,7 @@ import { createDb } from "./db.js";
 const expectedTables = [
   "users",
   "connected_accounts",
+  "oauth_sessions",
   "posts",
   "post_variants",
   "scheduled_posts",
@@ -30,4 +31,3 @@ try {
 } finally {
   close();
 }
-

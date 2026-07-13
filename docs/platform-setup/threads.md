@@ -1,132 +1,297 @@
 # Threads Setup
 
-**Status:** Planned first connector.
+**Status:** Implemented (local BYOA) — publish + management
 
-**Last verified:** Not yet verified.
+**Last verified:** 2026-07-10 (publish path + management tools + capability sync)
 
-This guide is a setup stub. Do not implement Threads OAuth, scopes, endpoint URLs, media rules, rate limits, publishing limits, or app-review behavior until current official Meta documentation has been checked and this file has been updated.
+Threads is the first live SocialMCP connector. OAuth connect, token encryption, text/media publish, schedule + worker publish, status checks, and **management tools** (list posts, replies, reply/hide, delete, insights, publishing limits) are implemented for local/self-hosted use. LinkedIn Personal (Phase 7) is also available as a **publish assistant** — see [`linkedin.md`](linkedin.md).
 
-## Official Docs To Verify
+### What works today
+- `connect_account` / CLI `socialmcp connect threads` (PKCE + HTTPS localhost callback)
+- Encrypted token storage + near-expiry refresh (≥24h old, within 7 days of expiry)
+- `validate_post`, `publish_now` (live), `schedule_post` + `pnpm dev:worker`
+- `get_post_status` (local rows + live Threads lookup when `platformPostId` exists)
+- Media via **public HTTPS URLs only** (`options.mediaUrls` or `mediaAssets.publicUrl`)
+- Management: `list_posts`, `get_post`, `fetch_comments`, `reply_to_comment`, `hide_comment`, `delete_post`, `get_analytics`, `get_platform_limits`
 
-Add official Meta documentation links here before implementation:
+### Not in this pass
+- Local media upload/CDN hosting
+- Native Threads scheduling (SocialMCP worker schedules instead)
+- Mentions listing MCP tool (`threads_manage_mentions` is requested on OAuth; `list_mentions` not shipped yet)
+- Webhooks
 
-- Meta Threads API docs: https://developers.facebook.com/docs/threads/
-- Meta for Developers docs: https://developers.facebook.com/docs/
+## Official Docs Verified
 
-Verification status:
+- **Threads API Documentation Home:** [https://developers.facebook.com/docs/threads/](https://developers.facebook.com/docs/threads/)
+- **Threads Content Publishing Guide:** [https://developers.facebook.com/docs/threads/publish-threads/](https://developers.facebook.com/docs/threads/publish-threads/)
+- **Threads Media Container Status:** [https://developers.facebook.com/docs/threads/media-container-status/](https://developers.facebook.com/docs/threads/media-container-status/)
+- **Threads OAuth Token Flows:** [https://developers.facebook.com/docs/threads/token-exchange-and-refresh/](https://developers.facebook.com/docs/threads/token-exchange-and-refresh/)
 
-```text
-Not yet verified. Confirm current details from official docs before implementation.
-```
-
-Required areas to verify:
-
-```text
-Threads API overview
-OAuth flow relevant to Threads
-Required scopes/permissions
-Endpoint URLs
-Current API version
-Text publishing support
-Media publishing support
-Status/read support
-Rate limits
-Publishing limits
-App review requirements
-Token expiration and refresh behavior
-```
+---
 
 ## Required Environment Variables
 
-SocialMCP expects Meta app credentials to use:
+SocialMCP expects the developer's Meta Developer App credentials to be configured in `.env`:
 
 ```env
-META_CLIENT_ID=
-META_CLIENT_SECRET=
-META_REDIRECT_URI=http://localhost:3333/oauth/meta/callback
+META_CLIENT_ID=your-meta-app-client-id
+META_CLIENT_SECRET=your-meta-app-client-secret
+META_REDIRECT_URI=https://localhost:3333/oauth/meta/callback
+SSL_KEY_PATH=./localhost-key.pem
+SSL_CERT_PATH=./localhost.pem
+TOKEN_ENCRYPTION_KEY=base64-encoded-32-byte-key
 ```
 
-The redirect URI above is the SocialMCP local callback route. It is not a claim about Meta's OAuth endpoint.
+*Note: The `META_REDIRECT_URI` must match the registered Valid OAuth Redirect URIs in the Meta App Dashboard settings exactly. Meta currently requires `https://` even for localhost.*
 
-## Developer App Setup
+---
 
-Before implementation:
+## 1. OAuth Flow & Token Management
 
-1. Create or select a Meta developer app.
-2. Verify which product configuration is required for Threads API access.
-3. Configure the SocialMCP redirect URI.
-4. Verify required permissions/scopes from official docs.
-5. Verify whether app review is required for the intended use.
-6. Document any test-user or development-mode restrictions.
+Threads uses the standard Meta OAuth 2.0 flow to authorize users and retrieve app-scoped user access tokens.
 
-## Account Requirements
+### A. Authorization URL (Step 1)
+Redirect the user to the Threads authorization page:
+- **Endpoint:** `https://threads.net/oauth/authorize`
+- **Parameters:**
+  - `client_id`: Your Meta App ID (stored in `META_CLIENT_ID`)
+  - `redirect_uri`: Target callback route (`META_REDIRECT_URI`)
+  - `scope`: `threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies,threads_manage_mentions,threads_manage_insights,threads_delete`
+    (SocialMCP constant `THREADS_OAUTH_SCOPE_STRING`)
+  - `response_type`: `code`
+  - `state`: CSRF/session state
+  - `code_challenge` / `code_challenge_method=S256`: PKCE (SocialMCP always sends these)
 
-Not yet verified. Confirm from official docs before implementation.
+**Reconnect required:** Accounts connected before management scopes were added only have publish scopes. After upgrading SocialMCP, run `connect_account` / `socialmcp connect threads` again so the stored token and `connected_accounts.scopes` include replies, mentions, insights, and delete.
 
-Document here:
+### B. Short-Lived Access Token Exchange (Step 2)
+Exchange the returned authorization code for a short-lived token (valid for 1 hour):
+- **Endpoint:** `POST https://graph.threads.net/oauth/access_token`
+- **Parameters (JSON / URL-encoded body):**
+  - `client_id`: App ID
+  - `client_secret`: App Secret
+  - `grant_type`: `authorization_code`
+  - `redirect_uri`: Same redirect URI used in Step 1
+  - `code`: The authorization code received in the redirect callback
 
-```text
-Eligible account type
-Developer/test user requirements
-Connected profile requirements
-Production access requirements
+### C. Long-Lived Token Exchange (Step 3)
+Exchange the short-lived token for a long-lived user access token (valid for 60 days):
+- **Endpoint:** `GET https://graph.threads.net/access_token`
+- **Parameters:**
+  - `grant_type`: `th_exchange_token`
+  - `client_secret`: App Secret
+  - `access_token`: The short-lived token
+
+### D. Token Refresh
+Refresh an active long-lived token (extends its validity by 60 days):
+- **Endpoint:** `GET https://graph.threads.net/access_token`
+- **Parameters:**
+  - `grant_type`: `th_refresh_token`
+  - `access_token`: The current long-lived token
+- **Condition:** The token must be refreshed at least 24 hours after it was issued, and it must not have expired. Expired tokens cannot be refreshed; the user must re-authorize.
+
+---
+
+## 2. API Scope & Permissions
+
+### Currently used by SocialMCP (publish path)
+*   **`threads_basic`**: Required for all Threads endpoints (profile, list posts, etc.).
+*   **`threads_content_publish`**: Required for creating media containers and publishing them.
+
+### Required for Threads management (implemented)
+
+*   **`threads_read_replies`**: Read replies / conversations on the user’s posts.
+*   **`threads_manage_replies`**: Create replies (`reply_to_id`), hide/unhide replies, reply approvals.
+*   **`threads_manage_mentions`**: List posts where the user is tagged (`GET /{user-id}/mentions`); OAuth requested, dedicated MCP tool not shipped yet.
+*   **`threads_manage_insights`**: Media + user insights (likes, replies, views, followers, etc.).
+*   **`threads_delete`**: Delete the authenticated user’s own posts.
+
+*Note: Testers can grant these in Development Mode. Non-tester users require Meta App Review + published app for each permission.*
+
+---
+
+## 2b. Management API feasibility (verified)
+
+**Verdict: Yes — Meta officially supports the management goals** (list posts, read/reply to comments, delete, insights). SocialMCP exposes these as live MCP tools (Phase 6.5 Steps 2–4).
+
+| Goal | Officially supported? | Permission(s) | Primary endpoint(s) | Rate notes |
+|------|----------------------|---------------|---------------------|------------|
+| List own posts | Yes | `threads_basic` | `GET /{user-id}/threads` or `GET /me/threads` | App call limits apply |
+| Get single post | Yes | `threads_basic` | `GET /{threads-media-id}` | — |
+| Read replies / conversation | Yes | `threads_basic`, `threads_read_replies` | `GET /{media-id}/replies`, `GET /{media-id}/conversation` | — |
+| Reply to a post/comment | Yes | `threads_basic`, `threads_content_publish`, `threads_manage_replies` | Create container with `reply_to_id` → `threads_publish` | **1000 replies / 24h** |
+| List / reply to mentions | Yes | `threads_basic`, `threads_manage_mentions` (+ publish/reply scopes to respond) | `GET /{user-id}/mentions`; reply via `reply_to_id` | — |
+| Hide / unhide reply | Yes | `threads_manage_replies` | `POST /{reply-id}/manage_reply` (`hide=true\|false`) | — |
+| Delete own post | Yes | `threads_basic`, `threads_delete` | `DELETE /{threads-media-id}` | **100 deletes / 24h** |
+| Post insights (stats) | Yes | `threads_basic`, `threads_manage_insights` | `GET /{media-id}/insights?metric=...` | Nested reply metrics not included |
+| Profile insights | Yes | `threads_basic`, `threads_manage_insights` | `GET /{user-id}/threads_insights?metric=...` | `follower_demographics` needs ≥100 followers |
+| Quota check | Yes | varies by field | `GET /{user-id}/threads_publishing_limit` | posts / replies / deletes |
+
+### Official docs (management)
+- [Get Started / permissions](https://developers.facebook.com/docs/threads/get-started/) (updated Jun 30, 2026)
+- [Retrieve posts](https://developers.facebook.com/docs/threads/retrieve-and-discover-posts/retrieve-posts)
+- [Reply management reference](https://developers.facebook.com/docs/threads/reference/reply-management/)
+- [Publishing / `reply_to_id`](https://developers.facebook.com/documentation/threads/reference/publishing)
+- [Delete posts](https://developers.facebook.com/documentation/threads/posts/delete-posts) (updated Jul 22, 2025)
+- [Insights](https://developers.facebook.com/documentation/threads/insights) (updated Jan 30, 2026)
+- [Overview / rate limits](https://developers.facebook.com/docs/threads/overview/)
+- [Webhooks](https://developers.facebook.com/docs/threads/webhooks/) (optional later: `replies`, `delete`)
+
+### Out of scope for Phase 6.5 (optional later)
+- Public profile discovery (`threads_profile_discovery`) — not needed for “manage my account”
+- Keyword search / mentions — agent discovery features later
+- Webhooks — nice for SaaS realtime; not required for MCP tool MVP
+- Ghost posts — niche; defer
+
+### Media insights metrics (post-level)
+`views`, `likes`, `replies`, `reposts`, `quotes`, `shares` (some marked in-development by Meta)
+
+### User insights metrics (profile-level)
+`views`, `likes`, `replies`, `reposts`, `quotes`, `clicks`, `followers_count`, `follower_demographics`
+
+---
+
+## 3. Content & Media Specifications
+
+### Text Limits
+- **Main post text:** Maximum **500 characters** per post.
+  - *UTF-8 Character Counting:* Emojis and special characters count toward this limit based on their byte length.
+- **Supplemental text attachments:** Support up to **10,000 characters** (appended as long-form attachments, not counting toward the 500 main post limit).
+
+### Image Requirements
+- **Formats:** JPEG, PNG.
+- **Max File Size:** 8 MB.
+- **Aspect Ratio:** Supported from 10:1 to 1:10 (4:5 aspect ratio is recommended).
+- **Dimensions:** Min width 320px, Max width 1440px.
+
+### Video Requirements
+- **Formats:** MP4, MOV.
+- **Max Duration:** 5 minutes.
+- **Max File Size:** Recommended up to 100 MB.
+- **Video Codec:** HEVC or H264 (progressive scan, closed GOP, 4:2:0 chroma subsampling).
+- **Audio Codec:** AAC (mono or stereo, max 48kHz).
+- **Aspect Ratio:** 9:16 vertical aspect ratio is recommended.
+
+### Carousel limits
+- Up to **20 media items** (mix of images and videos) in a single carousel.
+
+### Publishing Quotas
+- **Moving Rate Limit:** Max **250 API-published posts** per 24-hour moving window per profile. (Carousels count as one post).
+
+---
+
+## 4. Content Publishing Workflow (Container Model)
+
+Because media files must be fetched and processed by Meta asynchronously, publishing requires a two-step process using containers.
+
+### Step 1: Create a Media Container
+Create a container for the post content.
+- **Endpoint:** `POST https://graph.threads.net/v1.0/{threads-user-id}/threads`
+- **Parameters:**
+  - `media_type`: `TEXT`, `IMAGE`, `VIDEO`, or `CAROUSEL`
+  - `text`: Text content (max 500 chars)
+  - `image_url` / `video_url`: Fully accessible public URL of the media (Meta server will download the media from here)
+  - `children`: (For carousels only) Array of children container IDs
+- **Response:** JSON containing a single `id` (this is the container ID).
+
+### Step 2: Poll Container Status
+Wait and check the status of the container before publishing it.
+- **Endpoint:** `GET https://graph.threads.net/v1.0/{threads-container-id}?fields=status,error_message&access_token={token}`
+- **SocialMCP default:** poll every **5 seconds** for up to **12 attempts** (~60s). Meta docs often suggest slower polling for large media; override via adapter options if needed.
+- **Status Values:**
+  - `FINISHED`: Ready to publish.
+  - `IN_PROGRESS`: Processing (continue polling).
+  - `PUBLISHED`: Already published.
+  - `ERROR`: Failed. Check `error_message` for details (e.g. `FAILED_DOWNLOADING_VIDEO`, `INVALID_ASPEC_RATIO`).
+  - `EXPIRED`: Not published within 24 hours.
+
+### Step 3: Publish the Container
+Once status is `FINISHED`, perform the publish request.
+- **Endpoint:** `POST https://graph.threads.net/v1.0/{threads-user-id}/threads_publish`
+- **Parameters:**
+  - `creation_id`: The verified container ID
+- **Response:** JSON containing the final platform `id` (the published Threads post ID).
+
+---
+
+## 5. Developer App Setup & Testing Rules
+
+### Setup Checklist
+1. Create a Meta Developer App select the "Threads" product integration.
+2. Configure OAuth settings under basic settings. Add `https://localhost:3333/oauth/meta/callback` to the redirect URI whitelist (plus uninstall/delete placeholders if Meta requires them).
+3. Add **Threads Tester** accounts in Meta App Roles (**App Roles > Roles > Add People > Threads Tester**).
+4. The tester **must log in** to their Threads account on a browser/mobile device, go to **Settings > Website Permissions > Pending Invites**, and accept the invitation.
+
+---
+
+## Implemented Behavior
+
+1. **`connect_account` / `socialmcp connect threads`:** Creates an OAuth session with PKCE (`code_challenge` + `code_verifier`), returns `https://threads.net/oauth/authorize`, and stores the encrypted long-lived token after callback.
+2. **`list_connected_accounts`:** Lists Threads profiles (no encrypted token fields).
+3. **`validate_post`:** Validates composed text length (max 500, link appended to text), HTTPS media URLs, and carousel size (≤20). Does not download remote media to check bytes.
+4. **`publish_now` / `schedule_post`:** Dry-run returns a publish preview (target account, text plan, media plan, risks). Live publish requires `confirm: true`, refreshes near-expiry tokens, creates containers, polls to `FINISHED`, publishes, and writes `publish_logs`.
+5. **Worker:** `pnpm dev:worker` polls due `scheduled_posts` and publishes Threads items.
+6. **Media:** Pass `options.mediaUrls` as public HTTPS URLs. Local file paths are rejected.
+7. **Management tools:** `list_posts` / `get_post` / `fetch_comments` / `get_analytics` / `get_platform_limits` call Meta with the connected account token. `reply_to_comment`, `hide_comment`, and `delete_post` require `dryRun: true` or `confirm: true` and write redacted `publish_logs` on live runs.
+
+### Live management smoke checklist (tester account)
+
+No long `PATH=...` needed — root scripts pin Node 22.
+
+**1. Meta app + reconnect**
+
+Enable management permissions (including `threads_manage_mentions`), then:
+
+```bash
+# terminal 1
+pnpm dev:api
+
+# terminal 2
+pnpm dev:cli -- connect threads
 ```
 
-## Planned MVP Behavior
+**2. Unit tests (optional)**
 
-Planned only after docs verification:
-
-```text
-connect_account for Threads
-list_connected_accounts
-validate_post
-publish_now with dryRun support
-publish_now requiring confirm: true for real publishing
-schedule_post through SocialMCP scheduler
-get_post_status where officially supported
+```bash
+pnpm test
 ```
 
-## Threads +1 Safety Improvement
+**3. Live smoke (after reconnect)**
 
-Threads publishing should include a publish preview before non-dry-run execution:
+```bash
+pnpm smoke:list-posts
 
-```text
-final text/media plan
-target account
-detected risks
-validation result
-required confirmation
+# copy a media id from the output, then:
+SMOKE_POST_ID=... pnpm smoke:get-post
+SMOKE_POST_ID=... pnpm smoke:fetch-comments
+SMOKE_POST_ID=... pnpm smoke:reply              # dry-run
+SMOKE_POST_ID=... SMOKE_CONFIRM=1 pnpm smoke:reply   # live reply
+SMOKE_POST_ID=... pnpm smoke:analytics
+pnpm smoke:limits
+
+# delete ONLY a test post you created for this:
+SMOKE_POST_ID=... pnpm smoke:delete             # dry-run
+SMOKE_POST_ID=... SMOKE_CONFIRM=1 pnpm smoke:delete
 ```
 
-## Test Checklist
+Expect `ok: true` (not `AUTH_ERROR` / reconnect). Dry-runs must not mutate Meta; confirmed reply/delete write `publish_logs`.
 
-Before marking Threads done:
+### Opt-in live media test
+Host an image on a public HTTPS URL, then:
 
-```text
-Official docs verified and linked
-Last verified date updated
-OAuth mocked integration test added
-validatePost tests added
-dryRun publish test added
-confirm: true publish guard test added
-auth failure test added
-rate-limit test added if supported by documented behavior
-platform rejection test added
-opt-in live test documented
-```
-
-## Troubleshooting
-
-To be completed after official docs verification.
-
-Initial troubleshooting categories:
-
-```text
-Invalid redirect URI
-Missing or incorrect app credentials
-Permission/scope denial
-App review or development-mode restriction
-Expired token
-Rate limit
-Platform validation rejection
+```bash
+# with connected Threads account (Node 22 via wrapper)
+bash ./scripts/with-node22.sh node --import tsx --env-file=.env --input-type=module -e '
+import { createToolContext } from "./apps/mcp-server/src/lib/context.ts";
+import { publishNowTool } from "./apps/mcp-server/src/tools/service.ts";
+const context = createToolContext();
+try {
+  console.log(await publishNowTool(context, {
+    platforms: ["threads"],
+    text: "Media live test",
+    options: { mediaUrls: ["https://YOUR_PUBLIC_HTTPS_IMAGE.jpg"] },
+    confirm: true
+  }));
+} finally { context.close(); }
+'
 ```

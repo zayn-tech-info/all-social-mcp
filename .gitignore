@@ -16,3 +16,7 @@ coverage/
 
 *.log
 logs/
+
+*.pem
+localhost-key.pem
+localhost.pem

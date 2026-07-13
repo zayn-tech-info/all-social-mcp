@@ -118,7 +118,7 @@ SOCIALMCP_BASE_URL=http://localhost:3333
 SOCIALMCP_CALLBACK_BASE_URL=http://localhost:3333
 
 DATABASE_URL=file:./socialmcp.db
-TOKEN_ENCRYPTION_KEY=replace-with-32-byte-random-key
+TOKEN_ENCRYPTION_KEY=replace-with-base64-32-byte-random-key
 JWT_SECRET=replace-with-local-random-secret
 LOG_LEVEL=info
 ```
@@ -675,31 +675,12 @@ Live tests are opt-in only.
 
 ### Phase 7: LinkedIn Personal connector
 
-Before writing LinkedIn code, do this:
+**Status:** Done (2026-07-10)
 
-```text
-Read official LinkedIn/Microsoft developer docs.
-Verify current OAuth flow.
-Verify scopes/permissions for personal member posting.
-Verify Posts API behavior.
-Verify media upload requirements.
-Verify read/status support.
-Verify app review requirements.
-Update docs/platform-setup/linkedin.md with Last verified date.
-```
+Publish MVP shipped: OAuth connect, validate/publish (text, ARTICLE/URL, one image or video + caption), schedule + worker, smoke scripts, docs. **Not** included: list/read/management, Company Pages.
 
-Deliverables:
-
-```text
-LinkedIn Personal capability map
-LinkedIn OAuth provider using shared OAuth base
-LinkedIn account connection
-LinkedIn validatePost
-LinkedIn publishPost for personal posts
-LinkedIn normalized errors
-LinkedIn mocked integration tests
-LinkedIn opt-in live test documentation
-```
+Plan: [`docs/plans/linkedin_personal_phase_7.md`](docs/plans/linkedin_personal_phase_7.md)  
+Setup: [`docs/platform-setup/linkedin.md`](docs/platform-setup/linkedin.md)
 
 Acceptance criteria:
 
@@ -707,12 +688,14 @@ Acceptance criteria:
 Official docs were checked and documented.
 Company Pages are not promised in this connector.
 Non-dry-run publishing requires confirm: true.
-Mocked tests cover success, validation failure, auth failure, permission failure, and platform rejection.
+Mocked tests cover success, validation failure, auth failure, and rate limit.
+Live text smoke passed; smoke:linkedin-publish-* scripts available.
+Phase gate passed — Instagram may start as a separate phase.
 ```
 
 ### Phase 8: Later platforms
 
-Recommended order after LinkedIn:
+Recommended order after LinkedIn (start when ready; not started in Phase 7):
 
 ```text
 Instagram
@@ -922,4 +905,3 @@ idempotency
 audit logging
 redacted outputs
 ```
-

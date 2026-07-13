@@ -40,6 +40,27 @@ export const connectedAccounts = sqliteTable(
   ]
 );
 
+export const oauthSessions = sqliteTable(
+  "oauth_sessions",
+  {
+    id: text("id").primaryKey(),
+    provider: text("provider").notNull(),
+    platform: text("platform").notNull(),
+    stateHash: text("state_hash").notNull(),
+    pkceVerifier: text("pkce_verifier"),
+    redirectUri: text("redirect_uri").notNull(),
+    status: text("status").notNull().default("pending"),
+    expiresAt: text("expires_at").notNull(),
+    metadataJson: text("metadata_json"),
+    ...timestamps
+  },
+  (table) => [
+    uniqueIndex("oauth_sessions_state_hash_unique").on(table.stateHash),
+    index("oauth_sessions_provider_status_idx").on(table.provider, table.status),
+    index("oauth_sessions_expires_at_idx").on(table.expiresAt)
+  ]
+);
+
 export const posts = sqliteTable(
   "posts",
   {
@@ -96,6 +117,7 @@ export const scheduledPosts = sqliteTable(
       .notNull()
       .references(() => connectedAccounts.id, { onDelete: "restrict" }),
     publishAt: text("publish_at").notNull(),
+    originalPublishAt: text("original_publish_at"),
     timezone: text("timezone"),
     status: text("status").notNull().default("scheduled"),
     attemptCount: integer("attempt_count").notNull().default(0),
@@ -275,6 +297,7 @@ export const analyticsSnapshotsRelations = relations(analyticsSnapshots, ({ one 
 export const schema = {
   users,
   connectedAccounts,
+  oauthSessions,
   posts,
   postVariants,
   scheduledPosts,
@@ -290,4 +313,3 @@ export const schema = {
   mediaAssetsRelations,
   analyticsSnapshotsRelations
 };
-

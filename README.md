@@ -60,17 +60,35 @@ Later planned platforms include Instagram, Facebook Pages, Discord, TikTok, X, a
 
 ## Current Status
 
-Phase 0 documentation foundation is being established.
+Runtime code is implemented for local BYOA use. The monorepo includes:
 
-No runtime code exists yet. The next implementation milestone is MVP 0 scaffold:
+- **MCP server** (`apps/mcp-server`) with stdio transport and 19 high level tools
+- **API server** (`apps/api`) for health checks and OAuth callbacks on port 3333
+- **CLI** (`apps/cli`) with `doctor` and `connect` for Threads and LinkedIn Personal
+- **Worker** (`apps/worker`) that polls scheduled posts and publishes due jobs with retry backoff
+- **Shared packages** for adapters, database (SQLite + Drizzle), OAuth, and crypto
 
-- pnpm workspace.
-- TypeScript base config.
-- MCP server package with stdio transport.
-- CLI package with `doctor`.
-- API package with health route.
-- Worker package that boots as a no-op.
-- Shared package with platform/content types.
+### Platforms available today
+
+| Platform | Connect | Publish | Schedule | Management |
+|---|---|---|---|---|
+| **Threads** | Yes | Yes | Yes (local worker) | Yes (list, replies, delete, analytics, limits) |
+| **LinkedIn Personal** | Yes | Yes | Yes (local worker) | Publish only (no read/delete APIs on self serve path) |
+| **Instagram** | Yes | Yes (image + caption) | Yes (local worker) | Local publish logs only in v1 |
+| Facebook Pages, Discord, TikTok, X, Reddit | Scaffolded | No | No | No |
+
+### Quick start
+
+```bash
+cp .env.example .env   # fill in app credentials and TOKEN_ENCRYPTION_KEY
+pnpm install
+pnpm db:migrate
+pnpm dev:api           # OAuth callbacks (HTTPS recommended)
+pnpm dev:worker        # scheduled post publisher
+pnpm dev:mcp           # MCP stdio server for Cursor / Claude Desktop
+```
+
+See [BYOA setup](docs/byoa-setup.md) for OAuth and credential details.
 
 ## Safety Principles
 

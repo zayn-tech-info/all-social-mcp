@@ -8,10 +8,16 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "dev": "tsx src/index.ts"
+    "dev": "node --import tsx --env-file=../../.env src/index.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.7",
+    "@socialmcp/oauth": "workspace:*",
+    "@socialmcp/database": "workspace:*",
+    "@socialmcp/crypto": "workspace:*",
+    "@socialmcp/shared": "workspace:*",
+    "@socialmcp/adapters": "workspace:*",
+    "drizzle-orm": "^0.38.3",
     "hono": "^4.6.14"
   }
 }
