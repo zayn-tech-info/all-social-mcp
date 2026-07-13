@@ -1,0 +1,44 @@
+{
+  "name": "socialmcp",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.7.0",
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "scripts": {
+    "node:check": "bash ./scripts/with-node22.sh -v",
+    "build": "bash ./scripts/with-node22.sh pnpm -r --sort build",
+    "typecheck": "bash ./scripts/with-node22.sh pnpm -r --sort typecheck",
+    "db:generate": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/database generate",
+    "db:migrate": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/database migrate",
+    "db:check": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/database check",
+    "crypto:test": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/crypto test",
+    "oauth:test": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/oauth test",
+    "adapters:test": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/adapters test",
+    "mcp:test": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/mcp-server test",
+    "test": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/adapters test && bash ./scripts/with-node22.sh pnpm --filter @socialmcp/mcp-server test",
+    "dev:mcp": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/shared build && bash ./scripts/with-node22.sh pnpm --filter @socialmcp/mcp-server dev",
+    "dev:api": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/api dev",
+    "dev:cli": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/shared build && bash ./scripts/with-node22.sh pnpm --filter @socialmcp/cli dev",
+    "dev:worker": "bash ./scripts/with-node22.sh pnpm --filter @socialmcp/worker dev",
+    "smoke:list-posts": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-list-posts.mjs",
+    "smoke:get-post": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-get-post.mjs",
+    "smoke:fetch-comments": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-fetch-comments.mjs",
+    "smoke:reply": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-reply.mjs",
+    "smoke:analytics": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-analytics.mjs",
+    "smoke:limits": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-limits.mjs",
+    "smoke:delete": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-delete.mjs",
+    "smoke:linkedin-publish-dry": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-linkedin-publish.mjs",
+    "smoke:linkedin-publish": "SMOKE_CONFIRM=1 bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-linkedin-publish.mjs",
+    "smoke:instagram-step1": "bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-instagram-step1.mjs",
+    "smoke:instagram-step1:lookup": "INSTAGRAM_SMOKE_SKIP_PUBLISH=1 bash ./scripts/with-node22.sh node --import tsx --env-file=.env ./scripts/smoke-instagram-step1.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

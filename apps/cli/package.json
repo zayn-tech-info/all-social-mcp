@@ -1,0 +1,21 @@
+{
+  "name": "@socialmcp/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "socialmcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "node --import tsx --env-file=../../.env src/index.ts"
+  },
+  "dependencies": {
+    "@socialmcp/mcp-server": "workspace:*",
+    "@socialmcp/shared": "workspace:*",
+    "commander": "^12.1.0"
+  }
+}

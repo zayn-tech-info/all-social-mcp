@@ -1,0 +1,1227 @@
+import { createHash, randomUUID } from "node:crypto";
+import { connectedAccounts, posts, postVariants, scheduledPosts, publishLogs, mediaAssets, getValidThreadsTokenForAccount } from "@socialmcp/database";
+import { createOAuthSessionService, getInstagramRedirectUri, getMetaOAuthCredentials, getThreadsOAuthCredentials, getThreadsRedirectUri } from "@socialmcp/oauth";
+import { platformCapabilities, platforms, type Platform } from "@socialmcp/shared";
+import {
+  LINKEDIN_MAX_TEXT_LENGTH,
+  composeThreadsText,
+  THREADS_OAUTH_SCOPE_STRING,
+  LINKEDIN_OAUTH_SCOPE_STRING,
+  INSTAGRAM_OAUTH_SCOPE_STRING,
+  buildFacebookLoginAuthorizeUrl,
+  isPublishablePlatform,
+  requireAdapter,
+  ThreadsAdapter
+} from "@socialmcp/adapters";
+import { eq, inArray, or } from "drizzle-orm";
+import { ensureLocalDefaultUser, type ToolContext } from "../lib/context.js";
+import { collectOptionMediaUrls, assertHttpsMediaUrls } from "../lib/media.js";
+import {
+  assertPublishablePlatforms,
+  getValidTokenForPlatform,
+  inferContentTypeForPlatform,
+  isTokenResolutionError,
+  parseConnectedAccountIds,
+  resolveAccountsForPlatforms,
+  unavailablePlatformErrors,
+  validateWithAdapters
+} from "../lib/platforms.js";
+import { requireDryRunOrConfirmation, ToolSafetyError } from "../lib/safety.js";
+import type {
+  DeletePostInput,
+  FetchCommentsInput,
+  GetAnalyticsInput,
+  GetPlatformLimitsInput,
+  GetPostInput,
+  HideCommentInput,
+  ListPostsInput,
+  ReplyToCommentInput,
+  SchedulePostInput,
+  UnifiedPostInput
+} from "./schemas.js";
+
+interface ConnectedAccountPublic {
+  id: string;
+  userId: string;
+  platform: string;
+  platformAccountId: string;
+  platformUsername: string | null;
+  displayName: string | null;
+  scopes: string | null;
+  tokenType: string | null;
+  expiresAt: string | null;
+  status: string;
+  metadataJson: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function getThreadsAdapter(): ThreadsAdapter {
+  return requireAdapter("threads") as ThreadsAdapter;
+}
+
+export async function listPlatformsTool() {
+  return {
+    ok: true,
+    platforms,
+    capabilities: platformCapabilities
+  };
+}
+
+function oauthProviderForPlatform(platform: Platform): string {
+  if (platform === "threads") {
+    return "meta";
+  }
+  if (platform === "linkedin_personal") {
+    return "linkedin";
+  }
+  if (platform === "instagram") {
+    return "instagram";
+  }
+  return platform;
+}
+
+function redirectUriForPlatform(context: ToolContext, platform: Platform): string {
+  if (platform === "threads") {
+    return getThreadsRedirectUri() || `${context.callbackBaseUrl}/oauth/meta/callback`;
+  }
+  if (platform === "linkedin_personal") {
+    return (
+      process.env.LINKEDIN_REDIRECT_URI?.trim() || `${context.callbackBaseUrl}/oauth/linkedin/callback`
+    );
+  }
+  if (platform === "instagram") {
+    return getInstagramRedirectUri() || `${context.callbackBaseUrl}/oauth/instagram/callback`;
+  }
+  return `${context.callbackBaseUrl}/oauth/${platform}/callback`;
+}
+
+export async function connectAccountTool(context: ToolContext, input: { platform: Platform }) {
+  const oauthProvider = oauthProviderForPlatform(input.platform);
+  const redirectUri = redirectUriForPlatform(context, input.platform);
+  const liveConnect = isPublishablePlatform(input.platform);
+  const session = await createOAuthSessionService(context.database).create({
+    provider: oauthProvider,
+    platform: input.platform,
+    redirectUri,
+    metadata: { scaffoldOnly: !liveConnect, source: "mcp.connect_account" }
+  });
+
+  if (input.platform === "threads") {
+    const credentials = getThreadsOAuthCredentials();
+    if (!credentials) {
+      throw new ToolSafetyError(
+        "THREADS_CREDENTIALS_MISSING",
+        "THREADS_CLIENT_ID is not configured in .env"
+      );
+    }
+
+    const authorizeUrl =
+      `https://threads.net/oauth/authorize?client_id=${credentials.clientId}` +
+      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      `&scope=${encodeURIComponent(THREADS_OAUTH_SCOPE_STRING)}` +
+      `&response_type=code` +
+      `&state=${encodeURIComponent(session.state)}` +
+      `&code_challenge=${encodeURIComponent(session.pkceChallenge)}` +
+      `&code_challenge_method=S256`;
+
+    return {
+      ok: true,
+      provider: oauthProvider,
+      platform: input.platform,
+      sessionId: session.id,
+      redirectUri: session.redirectUri,
+      authorizeUrl,
+      expiresAt: session.expiresAt
+    };
+  }
+
+  if (input.platform === "linkedin_personal") {
+    const clientId = process.env.LINKEDIN_CLIENT_ID;
+    if (!clientId) {
+      throw new ToolSafetyError(
+        "LINKEDIN_CREDENTIALS_MISSING",
+        "LINKEDIN_CLIENT_ID is not configured in .env"
+      );
+    }
+
+    const authorizeUrl =
+      `https://www.linkedin.com/oauth/v2/authorization?response_type=code` +
+      `&client_id=${encodeURIComponent(clientId)}` +
+      `&redirect_uri=${encodeURIComponent(redirectUri)}` +
+      `&state=${encodeURIComponent(session.state)}` +
+      `&scope=${encodeURIComponent(LINKEDIN_OAUTH_SCOPE_STRING)}`;
+
+    return {
+      ok: true,
+      provider: oauthProvider,
+      platform: input.platform,
+      sessionId: session.id,
+      redirectUri: session.redirectUri,
+      authorizeUrl,
+      expiresAt: session.expiresAt
+    };
+  }
+
+  if (input.platform === "instagram") {
+    const credentials = getMetaOAuthCredentials();
+    if (!credentials) {
+      throw new ToolSafetyError("META_CREDENTIALS_MISSING", "META_CLIENT_ID is not configured in .env");
+    }
+
+    const authorizeUrl = buildFacebookLoginAuthorizeUrl({
+      clientId: credentials.clientId,
+      redirectUri,
+      state: session.state,
+      scope: INSTAGRAM_OAUTH_SCOPE_STRING
+    });
+
+    return {
+      ok: true,
+      provider: oauthProvider,
+      platform: input.platform,
+      sessionId: session.id,
+      redirectUri: session.redirectUri,
+      authorizeUrl,
+      expiresAt: session.expiresAt
+    };
+  }
+
+  const placeholderAuthorizeUrl = `${context.callbackBaseUrl}/oauth/${oauthProvider}/authorize-placeholder?state=${encodeURIComponent(
+    session.state
+  )}`;
+
+  return {
+    ok: true,
+    scaffoldOnly: true,
+    message: "Created a local OAuth session scaffold. Real provider authorization is not implemented yet.",
+    provider: oauthProvider,
+    platform: input.platform,
+    sessionId: session.id,
+    redirectUri: session.redirectUri,
+    placeholderAuthorizeUrl,
+    expiresAt: session.expiresAt
+  };
+}
+
+export async function listConnectedAccountsTool(context: ToolContext, input: { platform?: Platform }) {
+  const rows = await context.database.db.select().from(connectedAccounts);
+  const accounts = rows
+    .filter((account) => !input.platform || account.platform === input.platform)
+    .map(toPublicConnectedAccount);
+
+  return {
+    ok: true,
+    accounts
+  };
+}
+
+export async function validatePostTool(context: ToolContext, input: UnifiedPostInput) {
+  const errors = validateUnifiedPostContent(input);
+  const warnings: string[] = [];
+
+  let mediaUrls: string[] = [];
+  try {
+    mediaUrls = await resolveMediaUrls(context, input);
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : "Failed to resolve media URLs.");
+  }
+
+  errors.push(...unavailablePlatformErrors(input.platforms));
+
+  if (errors.length === 0) {
+    const adapterValidation = await validateWithAdapters(input, mediaUrls);
+    errors.push(...adapterValidation.errors);
+    warnings.push(...adapterValidation.warnings);
+  }
+
+  const textPlanByPlatform = buildTextPlanByPlatform(input);
+
+  return {
+    ok: errors.length === 0,
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    normalized: {
+      platforms: input.platforms,
+      contentType: input.contentType ?? inferContentType(input),
+      hasText: Boolean(input.text?.trim()),
+      hasLink: Boolean(input.link),
+      mediaAssetCount: input.mediaAssetIds?.length ?? 0,
+      mediaUrlCount: mediaUrls.length,
+      textPlanByPlatform,
+      composedTextLength:
+        input.platforms.length === 1
+          ? (textPlanByPlatform[input.platforms[0]!]?.length ?? 0)
+          : undefined
+    }
+  };
+}
+
+export async function createDraftTool(context: ToolContext, input: UnifiedPostInput) {
+  assertValidPostInput(input);
+  const userId = await ensureLocalDefaultUser(context);
+  const postId = randomUUID();
+  const baseContent = buildBaseContent(input);
+
+  await context.database.db.insert(posts).values({
+    id: postId,
+    userId,
+    title: input.title ?? null,
+    baseContent,
+    status: "draft",
+    metadataJson: JSON.stringify({ options: input.options ?? null })
+  });
+
+  const variants = input.platforms.map((platform) => ({
+    id: randomUUID(),
+    postId,
+    platform,
+    connectedAccountId: null as string | null,
+    contentText: input.text ?? null,
+    contentJson: JSON.stringify({
+      link: input.link ?? null,
+      contentType: inferContentTypeForPlatform(platform, input)
+    }),
+    mediaAssetIdsJson: JSON.stringify(input.mediaAssetIds ?? []),
+    validationStatus: "draft",
+    validationErrorsJson: JSON.stringify([])
+  }));
+
+  for (const variant of variants) {
+    await context.database.db.insert(postVariants).values(variant);
+  }
+
+  return {
+    ok: true,
+    postId,
+    variantIds: variants.map((variant) => variant.id)
+  };
+}
+
+interface PlatformTextPlan {
+  composedText: string;
+  length: number;
+  maxLength: number;
+}
+
+function composePlatformText(platform: Platform, input: Pick<UnifiedPostInput, "text" | "link">): string {
+  if (platform === "threads") {
+    return composeThreadsText(input);
+  }
+  return input.text?.trim() ?? "";
+}
+
+function platformMaxTextLength(platform: Platform): number {
+  if (platform === "threads") {
+    return 500;
+  }
+  if (platform === "linkedin_personal") {
+    return LINKEDIN_MAX_TEXT_LENGTH;
+  }
+  return 0;
+}
+
+function buildTextPlanByPlatform(input: Pick<UnifiedPostInput, "platforms" | "text" | "link">): Record<string, PlatformTextPlan> {
+  const plans: Record<string, PlatformTextPlan> = {};
+  for (const platform of input.platforms) {
+    const composedText = composePlatformText(platform, input);
+    plans[platform] = {
+      composedText,
+      length: composedText.length,
+      maxLength: platformMaxTextLength(platform)
+    };
+  }
+  return plans;
+}
+
+function buildPublishPreview(
+  input: UnifiedPostInput,
+  accounts: Map<Platform, { id: string; platform: string; platformUsername?: string | null }>,
+  mediaUrls: string[]
+) {
+  const textPlanByPlatform = buildTextPlanByPlatform(input);
+  const risks: string[] = [];
+
+  if (input.platforms.includes("threads")) {
+    const threadsPlan = textPlanByPlatform.threads;
+    if (threadsPlan && threadsPlan.length > 450) {
+      risks.push(`Text is near the 500-character Threads limit (${threadsPlan.length}/500).`);
+    }
+    if (mediaUrls.length > 0) {
+      risks.push("Media URLs must remain publicly reachable over HTTPS when Meta fetches them.");
+    }
+    if (input.link) {
+      risks.push("Link will be appended to post text for Threads.");
+    }
+  }
+
+  if (input.platforms.includes("linkedin_personal")) {
+    const linkedInPlan = textPlanByPlatform.linkedin_personal;
+    if (linkedInPlan && linkedInPlan.length > 2700) {
+      risks.push(
+        `Text is near the ${LINKEDIN_MAX_TEXT_LENGTH}-character LinkedIn limit (${linkedInPlan.length}/${LINKEDIN_MAX_TEXT_LENGTH}).`
+      );
+    }
+    if (input.link && mediaUrls.length === 0) {
+      risks.push("Link will be published as an ARTICLE share on LinkedIn (originalUrl).");
+    }
+    if (mediaUrls.length > 0 || (input.mediaAssetIds && input.mediaAssetIds.length > 0)) {
+      risks.push(
+        "LinkedIn will fetch the HTTPS media URL, upload via registerUpload, and publish as IMAGE or VIDEO with the caption."
+      );
+      if (input.link) {
+        risks.push("Link + media cannot be combined on LinkedIn; validation will fail.");
+      }
+    }
+  }
+
+  const solePlatform = input.platforms.length === 1 ? input.platforms[0] : undefined;
+  const textPlan = solePlatform ? textPlanByPlatform[solePlatform] : undefined;
+
+  return {
+    targetAccounts: input.platforms.map((platform) => ({
+      platform,
+      connectedAccountId: accounts.get(platform)?.id ?? null,
+      username: accounts.get(platform)?.platformUsername ?? null
+    })),
+    textPlanByPlatform,
+    textPlan,
+    mediaPlan: {
+      count: mediaUrls.length,
+      urls: mediaUrls
+    },
+    risks
+  };
+}
+
+export async function schedulePostTool(context: ToolContext, input: SchedulePostInput) {
+  assertValidPostInput(input);
+  assertFutureSchedule(input.scheduledAt);
+  assertPublishablePlatforms(input.platforms);
+  requireDryRunOrConfirmation(input, "schedule_post");
+
+  const mediaUrls = await resolveMediaUrls(context, input);
+  const connectedAccountIds = parseConnectedAccountIds(input);
+  const accountByPlatform = await resolveAccountsForPlatforms(
+    context,
+    input.platforms,
+    input.connectedAccountId,
+    connectedAccountIds
+  );
+
+  const adapterValidation = await validateWithAdapters(input, mediaUrls);
+  if (adapterValidation.errors.length > 0) {
+    throw new ToolSafetyError("VALIDATION_FAILED", adapterValidation.errors.join(" "), {
+      errors: adapterValidation.errors
+    });
+  }
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      preview: buildPublishPreview(input, accountByPlatform, mediaUrls),
+      wouldSchedule: input.platforms.map((platform) => ({
+        platform,
+        publishAt: new Date(input.scheduledAt).toISOString(),
+        connectedAccountId: accountByPlatform.get(platform)?.id ?? null
+      }))
+    };
+  }
+
+  const userId = await ensureLocalDefaultUser(context);
+  const postId = randomUUID();
+  const publishAt = new Date(input.scheduledAt).toISOString();
+
+  await context.database.db.insert(posts).values({
+    id: postId,
+    userId,
+    title: input.title ?? null,
+    baseContent: buildBaseContent(input),
+    status: "scheduled",
+    metadataJson: JSON.stringify({ options: input.options ?? null, mediaUrls })
+  });
+
+  const scheduled = [];
+
+  for (const platform of input.platforms) {
+    const variantId = randomUUID();
+    const account = accountByPlatform.get(platform);
+
+    if (!account) {
+      throw new ToolSafetyError("ACCOUNT_REQUIRED", `No connected account is available for ${platform}.`, { platform });
+    }
+
+    await context.database.db.insert(postVariants).values({
+      id: variantId,
+      postId,
+      platform,
+      connectedAccountId: account.id,
+      contentText: input.text ?? null,
+      contentJson: JSON.stringify({
+        link: input.link ?? null,
+        contentType: inferContentTypeForPlatform(platform, input),
+        mediaUrls
+      }),
+      mediaAssetIdsJson: JSON.stringify(input.mediaAssetIds ?? []),
+      validationStatus: "valid",
+      validationErrorsJson: JSON.stringify([])
+    });
+
+    const scheduledPostId = randomUUID();
+    const idempotencyKey = buildIdempotencyKey(input.idempotencyKey, platform, account.id, publishAt, variantId);
+
+    await context.database.db.insert(scheduledPosts).values({
+      id: scheduledPostId,
+      postVariantId: variantId,
+      userId,
+      platform,
+      connectedAccountId: account.id,
+      publishAt,
+      originalPublishAt: publishAt,
+      timezone: input.timezone ?? null,
+      status: "scheduled",
+      idempotencyKey
+    });
+
+    scheduled.push({
+      id: scheduledPostId,
+      postVariantId: variantId,
+      platform,
+      connectedAccountId: account.id,
+      publishAt,
+      status: "scheduled"
+    });
+  }
+
+  return {
+    ok: true,
+    postId,
+    scheduled
+  };
+}
+
+export async function publishNowTool(context: ToolContext, input: UnifiedPostInput) {
+  assertValidPostInput(input);
+  assertPublishablePlatforms(input.platforms);
+  requireDryRunOrConfirmation(input, "publish_now");
+
+  const mediaUrls = await resolveMediaUrls(context, input);
+  const connectedAccountIds = parseConnectedAccountIds(input);
+  const accountByPlatform = await resolveAccountsForPlatforms(
+    context,
+    input.platforms,
+    input.connectedAccountId,
+    connectedAccountIds
+  );
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      wouldPublishTo: input.platforms,
+      preview: buildPublishPreview(input, accountByPlatform, mediaUrls),
+      message: "Dry run only. No external platform API call was made."
+    };
+  }
+
+  const userId = await ensureLocalDefaultUser(context);
+  const results: Record<string, unknown> = {};
+  let overallOk = true;
+
+  for (const platform of input.platforms) {
+    try {
+      const accountRef = accountByPlatform.get(platform);
+      if (!accountRef) {
+        results[platform] = {
+          ok: false,
+          errorCode: "ACCOUNT_REQUIRED",
+          errorMessage: `No active connected account was found for ${platform}.`
+        };
+        overallOk = false;
+        continue;
+      }
+
+      const [account] = await context.database.db
+        .select()
+        .from(connectedAccounts)
+        .where(eq(connectedAccounts.id, accountRef.id))
+        .limit(1);
+
+      if (!account) {
+        results[platform] = {
+          ok: false,
+          errorCode: "ACCOUNT_REQUIRED",
+          errorMessage: `No active connected account was found for ${platform}.`
+        };
+        overallOk = false;
+        continue;
+      }
+
+      const { token, refreshed } = await getValidTokenForPlatform(context.database, platform, account);
+      const adapter = requireAdapter(platform);
+      const publishResult = await adapter.publishPost(
+        {
+          ...input,
+          options: {
+            ...input.options,
+            mediaUrls
+          }
+        },
+        token,
+        account.platformAccountId
+      );
+
+      if (!publishResult.ok && publishResult.errorCode === "AUTH_ERROR") {
+        await context.database.db
+          .update(connectedAccounts)
+          .set({ status: "reconnect_required", updatedAt: new Date().toISOString() })
+          .where(eq(connectedAccounts.id, account.id));
+      }
+
+      await context.database.db.insert(publishLogs).values({
+        id: randomUUID(),
+        userId,
+        platform,
+        connectedAccountId: account.id,
+        requestPayloadRedacted: publishResult.requestPayloadRedacted ?? null,
+        responsePayloadRedacted: publishResult.responsePayloadRedacted ?? null,
+        status: publishResult.ok ? "success" : "failed",
+        platformPostId: publishResult.platformPostId ?? null,
+        errorCode: publishResult.errorCode ?? null,
+        errorMessage: publishResult.errorMessage ?? null
+      });
+
+      results[platform] = { ...publishResult, tokenRefreshed: refreshed };
+      if (!publishResult.ok) {
+        overallOk = false;
+      }
+    } catch (err: unknown) {
+      overallOk = false;
+      if (isTokenResolutionError(err)) {
+        results[platform] = {
+          ok: false,
+          errorCode: err.code,
+          errorMessage: err.message
+        };
+      } else {
+        results[platform] = {
+          ok: false,
+          errorCode: "PUBLISHING_EXCEPTION",
+          errorMessage: err instanceof Error ? err.message : "Publishing failed."
+        };
+      }
+    }
+  }
+
+  return {
+    ok: overallOk,
+    results
+  };
+}
+
+export async function getScheduledPostsTool(context: ToolContext, input: { platform?: Platform; status?: string }) {
+  const rows = await context.database.db.select().from(scheduledPosts);
+  const scheduled = rows
+    .filter((row) => !input.platform || row.platform === input.platform)
+    .filter((row) => !input.status || row.status === input.status)
+    .map((row) => ({
+      id: row.id,
+      postVariantId: row.postVariantId,
+      userId: row.userId,
+      platform: row.platform,
+      connectedAccountId: row.connectedAccountId,
+      publishAt: row.publishAt,
+      originalPublishAt: row.originalPublishAt ?? row.publishAt,
+      timezone: row.timezone,
+      status: row.status,
+      attemptCount: row.attemptCount,
+      lastError: row.lastError,
+      idempotencyKey: row.idempotencyKey,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt
+    }));
+
+  return {
+    ok: true,
+    scheduled
+  };
+}
+
+export async function cancelScheduledPostTool(
+  context: ToolContext,
+  input: { scheduledPostId: string; dryRun?: boolean; confirm?: boolean }
+) {
+  requireDryRunOrConfirmation(input, "cancel_scheduled_post");
+  const [existing] = await context.database.db
+    .select()
+    .from(scheduledPosts)
+    .where(eq(scheduledPosts.id, input.scheduledPostId))
+    .limit(1);
+
+  if (!existing) {
+    throw new ToolSafetyError("SCHEDULED_POST_NOT_FOUND", "Scheduled post was not found.", {
+      scheduledPostId: input.scheduledPostId
+    });
+  }
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      wouldCancel: {
+        id: existing.id,
+        status: existing.status
+      }
+    };
+  }
+
+  await context.database.db
+    .update(scheduledPosts)
+    .set({ status: "cancelled", updatedAt: new Date().toISOString() })
+    .where(eq(scheduledPosts.id, input.scheduledPostId));
+
+  return {
+    ok: true,
+    scheduledPostId: input.scheduledPostId,
+    status: "cancelled"
+  };
+}
+
+export async function getPostStatusTool(context: ToolContext, input: { postId?: string; scheduledPostId?: string }) {
+  if (!input.postId && !input.scheduledPostId) {
+    throw new ToolSafetyError("POST_STATUS_TARGET_REQUIRED", "Provide postId or scheduledPostId.");
+  }
+
+  const postRows = input.postId
+    ? await context.database.db.select().from(posts).where(eq(posts.id, input.postId)).limit(1)
+    : [];
+
+  const scheduledRows = input.scheduledPostId
+    ? await context.database.db.select().from(scheduledPosts).where(eq(scheduledPosts.id, input.scheduledPostId)).limit(1)
+    : input.postId
+      ? await getScheduledRowsForPost(context, input.postId)
+      : [];
+
+  let logRows =
+    input.scheduledPostId
+      ? await context.database.db
+          .select()
+          .from(publishLogs)
+          .where(eq(publishLogs.scheduledPostId, input.scheduledPostId))
+      : [];
+
+  if (logRows.length === 0 && input.postId) {
+    const variants = await context.database.db.select().from(postVariants).where(eq(postVariants.postId, input.postId));
+    const variantIds = variants.map((variant) => variant.id);
+    const scheduledForPost = await getScheduledRowsForPost(context, input.postId);
+    const scheduledIds = scheduledForPost.map((row) => row.id);
+    const conditions = [];
+
+    if (variantIds.length > 0) {
+      conditions.push(inArray(publishLogs.postVariantId, variantIds));
+    }
+    if (scheduledIds.length > 0) {
+      conditions.push(inArray(publishLogs.scheduledPostId, scheduledIds));
+    }
+
+    if (conditions.length === 1) {
+      logRows = await context.database.db.select().from(publishLogs).where(conditions[0]!);
+    } else if (conditions.length > 1) {
+      logRows = await context.database.db.select().from(publishLogs).where(or(...conditions));
+    }
+  }
+
+  const platformStatuses: Array<Record<string, unknown>> = [];
+
+  for (const log of logRows) {
+    if (log.platform !== "threads" || !log.platformPostId || !log.connectedAccountId) {
+      continue;
+    }
+
+    const [account] = await context.database.db
+      .select()
+      .from(connectedAccounts)
+      .where(eq(connectedAccounts.id, log.connectedAccountId))
+      .limit(1);
+
+    if (!account) {
+      continue;
+    }
+
+    try {
+      const { token } = await getValidThreadsTokenForAccount(context.database, account);
+      const threadsAdapter = getThreadsAdapter();
+      const live = await threadsAdapter.getPostStatus?.(log.platformPostId, token);
+      if (live) {
+        platformStatuses.push({
+          platform: "threads",
+          platformPostId: log.platformPostId,
+          ...live
+        });
+      }
+    } catch (error) {
+      platformStatuses.push({
+        platform: "threads",
+        platformPostId: log.platformPostId,
+        status: "failed",
+        lastError: error instanceof Error ? error.message : "Failed to fetch platform status"
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    post: postRows[0]
+      ? {
+          id: postRows[0].id,
+          status: postRows[0].status,
+          title: postRows[0].title,
+          createdAt: postRows[0].createdAt,
+          updatedAt: postRows[0].updatedAt
+        }
+      : null,
+    scheduled: scheduledRows.map((row) => ({
+      id: row.id,
+      platform: row.platform,
+      publishAt: row.publishAt,
+      originalPublishAt: row.originalPublishAt ?? row.publishAt,
+      status: row.status,
+      attemptCount: row.attemptCount,
+      lastError: row.lastError
+    })),
+    publishLogs: logRows.map((row) => ({
+      id: row.id,
+      platform: row.platform,
+      status: row.status,
+      platformPostId: row.platformPostId,
+      errorCode: row.errorCode,
+      errorMessage: row.errorMessage,
+      createdAt: row.createdAt
+    })),
+    platformStatuses
+  };
+}
+
+export async function listPostsTool(context: ToolContext, input: ListPostsInput) {
+  assertThreadsPlatform(input.platform);
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const result = await getThreadsAdapter().listPosts(token, { limit: input.limit });
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function getPostTool(context: ToolContext, input: GetPostInput) {
+  assertThreadsPlatform(input.platform);
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const result = await getThreadsAdapter().getPost(input.platformPostId, token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function fetchCommentsTool(context: ToolContext, input: FetchCommentsInput) {
+  assertThreadsPlatform(input.platform);
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const mode = input.mode ?? "replies";
+  const result =
+    mode === "conversation"
+      ? await getThreadsAdapter().listConversation(input.platformPostId, token)
+      : await getThreadsAdapter().listReplies(input.platformPostId, token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed,
+    mode
+  };
+}
+
+export async function replyToCommentTool(context: ToolContext, input: ReplyToCommentInput) {
+  assertThreadsPlatform(input.platform);
+  requireDryRunOrConfirmation(input, "reply_to_comment");
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      platform: "threads" as const,
+      wouldReplyTo: input.platformPostId,
+      preview: {
+        text: input.text,
+        mediaUrls: input.mediaUrls ?? [],
+        textLength: input.text.length
+      },
+      message: "Dry run only. No external platform API call was made."
+    };
+  }
+
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const userId = await ensureLocalDefaultUser(context);
+  const result = await getThreadsAdapter().replyToPost(
+    {
+      replyToId: input.platformPostId,
+      text: input.text,
+      mediaUrls: input.mediaUrls
+    },
+    token,
+    account.platformAccountId
+  );
+
+  if (!result.ok && result.errorCode === "AUTH_ERROR") {
+    await context.database.db
+      .update(connectedAccounts)
+      .set({ status: "reconnect_required", updatedAt: new Date().toISOString() })
+      .where(eq(connectedAccounts.id, account.id));
+  }
+
+  await context.database.db.insert(publishLogs).values({
+    id: randomUUID(),
+    userId,
+    platform: "threads",
+    connectedAccountId: account.id,
+    requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+    responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+    status: result.ok ? "success" : "failed",
+    platformPostId: result.platformPostId ?? null,
+    errorCode: result.errorCode ?? null,
+    errorMessage: result.errorMessage ?? null
+  });
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function hideCommentTool(context: ToolContext, input: HideCommentInput) {
+  assertThreadsPlatform(input.platform);
+  requireDryRunOrConfirmation(input, "hide_comment");
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      platform: "threads" as const,
+      wouldHide: {
+        replyId: input.replyId,
+        hide: input.hide
+      },
+      message: "Dry run only. No external platform API call was made."
+    };
+  }
+
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const userId = await ensureLocalDefaultUser(context);
+  const result = await getThreadsAdapter().hideReply(input.replyId, input.hide, token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  await context.database.db.insert(publishLogs).values({
+    id: randomUUID(),
+    userId,
+    platform: "threads",
+    connectedAccountId: account.id,
+    requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+    responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+    status: result.ok ? "success" : "failed",
+    platformPostId: input.replyId,
+    errorCode: result.errorCode ?? null,
+    errorMessage: result.errorMessage ?? null
+  });
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function deletePostTool(context: ToolContext, input: DeletePostInput) {
+  assertThreadsPlatform(input.platform);
+  requireDryRunOrConfirmation(input, "delete_post");
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      platform: "threads" as const,
+      wouldDelete: input.platformPostId,
+      message: "Dry run only. No external platform API call was made."
+    };
+  }
+
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const userId = await ensureLocalDefaultUser(context);
+  const result = await getThreadsAdapter().deletePost(input.platformPostId, token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  await context.database.db.insert(publishLogs).values({
+    id: randomUUID(),
+    userId,
+    platform: "threads",
+    connectedAccountId: account.id,
+    requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+    responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+    status: result.ok ? "success" : "failed",
+    platformPostId: input.platformPostId,
+    errorCode: result.errorCode ?? null,
+    errorMessage: result.errorMessage ?? null
+  });
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function getAnalyticsTool(context: ToolContext, input: GetAnalyticsInput) {
+  assertThreadsPlatform(input.platform);
+  const scope = input.scope ?? (input.platformPostId ? "post" : "profile");
+  if ((scope === "post" || scope === "both") && !input.platformPostId) {
+    throw new ToolSafetyError("PLATFORM_POST_ID_REQUIRED", "platformPostId is required for post analytics.");
+  }
+
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const response: Record<string, unknown> = {
+    ok: true,
+    platform: "threads",
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed,
+    scope
+  };
+
+  if (scope === "post" || scope === "both") {
+    const postInsights = await getThreadsAdapter().getMediaInsights(input.platformPostId!, token, input.metrics);
+    await markReconnectIfAuthError(context, account.id, postInsights);
+    response.post = postInsights;
+    if (!postInsights.ok) {
+      response.ok = false;
+    }
+  }
+
+  if (scope === "profile" || scope === "both") {
+    const profileInsights = await getThreadsAdapter().getUserInsights(token, input.metrics);
+    await markReconnectIfAuthError(context, account.id, profileInsights);
+    response.profile = profileInsights;
+    if (!profileInsights.ok) {
+      response.ok = false;
+    }
+  }
+
+  return response;
+}
+
+export async function getPlatformLimitsTool(context: ToolContext, input: GetPlatformLimitsInput) {
+  assertThreadsPlatform(input.platform);
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const result = await getThreadsAdapter().getPublishingLimit(token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+function assertThreadsPlatform(platform?: string): void {
+  if (platform && platform !== "threads") {
+    throw new ToolSafetyError(
+      "PLATFORM_NOT_SUPPORTED",
+      `Management tools currently support Threads only (received: ${platform}).`
+    );
+  }
+}
+
+async function resolveThreadsAccountAndToken(context: ToolContext, connectedAccountId?: string) {
+  const accountMap = await resolveAccountsForPlatforms(context, ["threads"], connectedAccountId);
+  const accountRef = accountMap.get("threads");
+  if (!accountRef) {
+    throw new ToolSafetyError("ACCOUNT_REQUIRED", "No active connected Threads account was found.", {
+      connectedAccountId: connectedAccountId ?? null
+    });
+  }
+
+  const [account] = await context.database.db
+    .select()
+    .from(connectedAccounts)
+    .where(eq(connectedAccounts.id, accountRef.id))
+    .limit(1);
+
+  if (!account) {
+    throw new ToolSafetyError("ACCOUNT_REQUIRED", "No active connected Threads account was found.", {
+      connectedAccountId: connectedAccountId ?? null
+    });
+  }
+
+  try {
+    const resolved = await getValidTokenForPlatform(context.database, "threads", account);
+    return { account, token: resolved.token, refreshed: resolved.refreshed };
+  } catch (error) {
+    if (isTokenResolutionError(error)) {
+      throw new ToolSafetyError(error.code, error.message, { accountId: account.id });
+    }
+    throw error;
+  }
+}
+
+async function markReconnectIfAuthError(
+  context: ToolContext,
+  accountId: string,
+  result: { ok: boolean; errorCode?: string }
+): Promise<void> {
+  if (!result.ok && result.errorCode === "AUTH_ERROR") {
+    await context.database.db
+      .update(connectedAccounts)
+      .set({ status: "reconnect_required", updatedAt: new Date().toISOString() })
+      .where(eq(connectedAccounts.id, accountId));
+  }
+}
+
+async function resolveMediaUrls(context: ToolContext, input: UnifiedPostInput): Promise<string[]> {
+  const fromOptions = collectOptionMediaUrls(input.options);
+  const urls: string[] = [...fromOptions];
+
+  if (input.mediaAssetIds && input.mediaAssetIds.length > 0) {
+    const assets = await context.database.db
+      .select()
+      .from(mediaAssets)
+      .where(inArray(mediaAssets.id, input.mediaAssetIds));
+
+    for (const assetId of input.mediaAssetIds) {
+      const asset = assets.find((row) => row.id === assetId);
+      if (!asset) {
+        throw new Error(`Media asset not found: ${assetId}`);
+      }
+      if (!asset.publicUrl) {
+        throw new Error(
+          `Media asset ${assetId} has no publicUrl. Publicly reachable HTTPS URLs are required (localPath is not supported).`
+        );
+      }
+      urls.push(asset.publicUrl);
+    }
+  }
+
+  return assertHttpsMediaUrls(urls);
+}
+
+function validateUnifiedPostContent(input: UnifiedPostInput): string[] {
+  const hasText = Boolean(input.text?.trim());
+  const hasLink = Boolean(input.link);
+  const hasMedia = Boolean(input.mediaAssetIds?.length) || collectOptionMediaUrls(input.options).length > 0;
+
+  return hasText || hasLink || hasMedia ? [] : ["At least one of text, link, mediaAssetIds, or options.mediaUrls is required."];
+}
+
+function assertValidPostInput(input: UnifiedPostInput): void {
+  const errors = validateUnifiedPostContent(input);
+
+  if (errors.length > 0) {
+    throw new ToolSafetyError("POST_CONTENT_REQUIRED", "Post content is required.", { errors });
+  }
+}
+
+function assertFutureSchedule(scheduledAt: string): void {
+  const timestamp = Date.parse(scheduledAt);
+
+  if (Number.isNaN(timestamp)) {
+    throw new ToolSafetyError("INVALID_SCHEDULE_TIME", "scheduledAt must be a valid date/time string.");
+  }
+
+  if (timestamp <= Date.now()) {
+    throw new ToolSafetyError("SCHEDULE_TIME_MUST_BE_FUTURE", "scheduledAt must be in the future.");
+  }
+}
+
+function buildBaseContent(input: UnifiedPostInput): string {
+  return JSON.stringify({
+    text: input.text ?? null,
+    link: input.link ?? null,
+    mediaAssetIds: input.mediaAssetIds ?? [],
+    contentType: input.contentType ?? inferContentType(input)
+  });
+}
+
+function inferContentType(input: UnifiedPostInput): string {
+  if (input.contentType) {
+    return input.contentType;
+  }
+
+  const mediaCount = (input.mediaAssetIds?.length ?? 0) + collectOptionMediaUrls(input.options).length;
+  if (mediaCount > 1) {
+    return "carousel";
+  }
+  if (mediaCount === 1) {
+    return "image";
+  }
+
+  if (input.link) {
+    return "link";
+  }
+
+  return "text";
+}
+
+async function getScheduledRowsForPost(context: ToolContext, postId: string) {
+  const variants = await context.database.db.select().from(postVariants).where(eq(postVariants.postId, postId));
+  const rows = [];
+
+  for (const variant of variants) {
+    const variantScheduled = await context.database.db
+      .select()
+      .from(scheduledPosts)
+      .where(eq(scheduledPosts.postVariantId, variant.id));
+    rows.push(...variantScheduled);
+  }
+
+  return rows;
+}
+
+function buildIdempotencyKey(
+  explicitKey: string | undefined,
+  platform: string,
+  accountId: string,
+  publishAt: string,
+  variantId: string
+): string {
+  const base = explicitKey ? `${explicitKey}:${platform}` : `${platform}:${accountId}:${publishAt}:${variantId}`;
+  return createHash("sha256").update(base).digest("hex");
+}
+
+function toPublicConnectedAccount(account: typeof connectedAccounts.$inferSelect): ConnectedAccountPublic {
+  return {
+    id: account.id,
+    userId: account.userId,
+    platform: account.platform,
+    platformAccountId: account.platformAccountId,
+    platformUsername: account.platformUsername,
+    displayName: account.displayName,
+    scopes: account.scopes,
+    tokenType: account.tokenType,
+    expiresAt: account.expiresAt,
+    status: account.status,
+    metadataJson: account.metadataJson,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt
+  };
+}

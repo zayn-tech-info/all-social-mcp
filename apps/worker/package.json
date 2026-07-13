@@ -1,0 +1,21 @@
+{
+  "name": "@socialmcp/worker",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "node --import tsx --env-file=../../.env src/index.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@socialmcp/adapters": "workspace:*",
+    "@socialmcp/crypto": "workspace:*",
+    "@socialmcp/database": "workspace:*",
+    "@socialmcp/shared": "workspace:*",
+    "drizzle-orm": "^0.38.3"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "tool": "vitest",
+  "gate": null,
+  "additionalTools": [],
+  "e2eTool": "none",
+  "testDir": "beside source",
+  "filePattern": "*.test.ts",
+  "packageManager": "pnpm"
+}
