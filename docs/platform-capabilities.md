@@ -8,7 +8,7 @@ This document tracks planned platform support. Capability details must be verifi
 |---:|---|---|---|
 | 1 | Threads | Validate, publish, schedule (local worker), status, **management** (list/replies/reply/hide/delete/insights/limits) | **Available** |
 | 2 | LinkedIn Personal | Validate, publish text/link/image/video, schedule via worker, local status | **Available** (Phase 7 done — publish assistant; not management) |
-| 3 | Instagram | Media publishing and scheduling where officially supported | **In progress** (Step 1 smoke test passed; OAuth + adapter pending) |
+| 3 | Instagram | Validate, publish single image + caption, schedule via worker, local status | **Available** (v1 image Tracer Bullet) |
 | 4 | Facebook Pages | Page publishing and scheduling where officially supported | Planned later |
 | 5 | Discord | Webhook/bot messages and scheduling | Planned later |
 | 6 | TikTok | Content posting flow and media validation | Planned later |
@@ -111,30 +111,30 @@ maxMediaItems: 1
 **MVP scopes** (`LINKEDIN_OAUTH_SCOPE_STRING`): `openid profile email w_member_social` (space-delimited).  
 **Publish API:** `POST https://api.linkedin.com/v2/ugcPosts`. Details: [`docs/platform-setup/linkedin.md`](platform-setup/linkedin.md).
 
-### Instagram (in progress)
+### Instagram (available)
 
 ```text
-status: in_progress
+status: available
 supportsText: false (caption only; media required)
 supportsLinks: true (caption text only)
 supportsImages: true (JPEG, public HTTPS URL)
-supportsCarousel: planned after single image
-supportsShortVideo / LongVideo / Reels: planned after single image
+supportsCarousel: false (planned after single image)
+supportsShortVideo / LongVideo / Reels: false (planned after single image)
 supportsSchedulingNatively: false (SocialMCP worker)
 supportsAnalytics / Comments / Replies / Delete: false (deferred)
 requiresPublicMediaUrl: true
-maxTextLength: ~2200 (caption)
-maxMediaItems: 10 (carousel; v1 starts with 1)
-publishingLimit: 100 posts / 24h per IG account
+maxTextLength: 2200 (caption)
+maxMediaItems: 1 (v1; carousel up to 10 later)
+publishingLimit: 100 posts / 24h per IG account (API; tool not wired yet)
 ```
 
-**Today:** Step 1 Graph API smoke test passed (lookup + publish via Explorer token).  
-**Not wired yet:** `connect_account`, adapter, worker, MCP publish tools.
+**MCP tools (live):** `connect_account`, `validate_post`, `publish_now`, `schedule_post`; `get_post_status` from local `publish_logs` only.
 
-**OAuth path:** Facebook Login on `graph.facebook.com` (same Meta app as Threads).  
+**OAuth path:** Facebook Login on `graph.facebook.com` (Instagram Meta app via `META_CLIENT_ID` / `META_CLIENT_SECRET`; separate from Threads `THREADS_*`).  
 **Scopes:** `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`, `business_management`.  
 **Publish API:** `POST /{ig-id}/media` → poll `status_code` → `POST /{ig-id}/media_publish`.  
 Details: [`docs/platform-setup/instagram.md`](platform-setup/instagram.md).
+Spec: [`docs/specs/0001-instagram-publish-adapter.md`](specs/0001-instagram-publish-adapter.md).
 
 ## Special Guards
 

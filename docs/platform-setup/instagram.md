@@ -1,25 +1,30 @@
 # Instagram Setup
 
-**Status:** In progress — Step 1 smoke test **PASSED** (2026-07-13); OAuth + adapter not wired yet
+**Status:** Available (v1 image publish) — Spec [0001](../specs/0001-instagram-publish-adapter.md) Accepted
 
-**Last verified:** 2026-07-13
+**Last verified:** 2026-07-13 (live connect + publish + worker schedule + token refresh)
 
-Instagram is the third SocialMCP connector (after Threads and LinkedIn Personal). **Today:** Graph API smoke scripts prove account lookup and publish against a real IG business account. **Not yet built:** `connect_account`, adapter, worker, and MCP publish tools (Steps 4–6 in [`docs/plans/instagram_publish_plan.md`](../plans/instagram_publish_plan.md)).
+Instagram is the third SocialMCP connector (after Threads and LinkedIn Personal). **v1 ships** connect, validate, publish now, and schedule via the local worker for a **single public HTTPS JPEG** plus caption.
 
 ### Product expectation
 
-This connector is a **publish assistant** (connect → validate → publish/schedule), not a full Instagram management surface. Comments, insights, DMs, and Stories are deferred. **Instagram cannot publish text-only posts** — every post requires an image or video.
+This connector is a **publish assistant** (connect → validate → publish/schedule), not a full Instagram management surface. Comments, insights, DMs, and Stories are deferred. **Instagram cannot publish text-only posts** — every post requires an image or video (v1: one image).
 
 ### What works today
 
-- Step 1 smoke scripts: `pnpm smoke:instagram-step1`, `pnpm smoke:instagram-step1:lookup`
-- Verified against dev account **@zayntechinfo** linked to Facebook Page **Zayn Tech** (see [Step 1 results](../plans/instagram_step1_results.md))
+- CLI: `bash ./scripts/with-node22.sh pnpm --filter @socialmcp/cli dev connect instagram`
+- MCP: `connect_account`, `validate_post`, `publish_now`, `schedule_post`; `get_post_status` from local `publish_logs`
+- Worker: `pnpm dev:worker` publishes due Instagram rows
+- Step 1 smoke scripts remain useful for Graph debugging: `pnpm smoke:instagram-step1`, `pnpm smoke:instagram-step1:lookup`
+- Verified against **@zayntechinfo** linked to Facebook Page **Zayn Tech** (see [Step 1 results](../plans/instagram_step1_results.md))
 
-### Not implemented yet
+### Deferred (not in v1)
 
-- `connect_account` / CLI `socialmcp connect instagram`
-- `validate_post`, `publish_now`, `schedule_post`, worker publish
-- `get_platform_limits` for Instagram
+- Video / Reels publish
+- Carousel (up to 10 items)
+- Comments, replies, delete, insights
+- `get_platform_limits` for Instagram (`content_publishing_limit`)
+- Live Graph lookup in `get_post_status` (local logs only)
 
 ---
 
@@ -34,22 +39,29 @@ This connector is a **publish assistant** (connect → validate → publish/sche
 Verification status:
 
 ```text
-Verified 2026-07-13 via Step 1 smoke test (Graph API v21.0).
-Login path: Facebook Login on graph.facebook.com (same Meta app as Threads).
-OAuth + adapter implementation pending Steps 4–5.
+Verified 2026-07-13 via Step 1 smoke + live SocialMCP connect/publish/worker (Graph API v21.0).
+Login path: Facebook Login on graph.facebook.com (Instagram Meta Developer app).
+Threads uses a separate Meta Developer app (THREADS_* credentials).
 ```
 
 ---
 
 ## Required Environment Variables
 
-SocialMCP uses the **same Meta Developer app** as Threads. Instagram adds a separate Facebook Login redirect URI.
+Instagram and Threads use **separate Meta Developer apps**. Do not mix credentials.
 
 ```env
-META_CLIENT_ID=your-meta-app-client-id
-META_CLIENT_SECRET=your-meta-app-client-secret
+# Instagram (Facebook Login)
+META_CLIENT_ID=your-instagram-meta-app-client-id
+META_CLIENT_SECRET=your-instagram-meta-app-client-secret
 INSTAGRAM_REDIRECT_URI=https://localhost:3333/oauth/instagram/callback
 INSTAGRAM_GRAPH_API_VERSION=v21.0
+
+# Threads (separate app — not used for Instagram)
+# THREADS_CLIENT_ID=
+# THREADS_CLIENT_SECRET=
+# THREADS_REDIRECT_URI=https://localhost:3333/oauth/meta/callback
+
 TOKEN_ENCRYPTION_KEY=base64-encoded-32-byte-key
 SSL_KEY_PATH=./localhost-key.pem
 SSL_CERT_PATH=./localhost.pem
@@ -57,24 +69,23 @@ SSL_CERT_PATH=./localhost.pem
 
 Notes:
 
-- `INSTAGRAM_REDIRECT_URI` must match **Valid OAuth Redirect URIs** under Facebook Login in the Meta app dashboard exactly.
-- Use **HTTPS** for the Instagram callback (`https://localhost:3333/...`), same local TLS pattern as LinkedIn. Threads may use a separate `META_REDIRECT_URI` on `threads.net` OAuth.
+- `INSTAGRAM_REDIRECT_URI` must match **Valid OAuth Redirect URIs** under Facebook Login in the **Instagram** Meta app dashboard exactly.
+- Use **HTTPS** for the Instagram callback (`https://localhost:3333/...`), same local TLS pattern as LinkedIn.
 - Step 1 smoke-test-only vars (do not commit tokens): `INSTAGRAM_SMOKE_TEST_TOKEN`, `INSTAGRAM_PAGE_ID`, `INSTAGRAM_SMOKE_IMAGE_URL` — see [Smoke test](#smoke-test-step-1).
 
 ---
 
-## 1. Meta Developer App Setup (same app as Threads)
+## 1. Meta Developer App Setup (Instagram app)
 
-Use your existing Threads Meta app. **Do not create a separate app for Instagram.**
+Create or use a Meta Developer app dedicated to Instagram / Facebook Login. **Do not reuse the Threads app credentials in `META_*`.**
 
-1. Open [Meta for Developers](https://developers.facebook.com/) → your Threads app.
+1. Open [Meta for Developers](https://developers.facebook.com/) → your Instagram Meta app.
 2. **Add product → Instagram** (Instagram Graph API).
 3. **Add product → Facebook Login** (if not already present).
 4. Under **Facebook Login → Settings**, add Valid OAuth Redirect URI:
    ```
    https://localhost:3333/oauth/instagram/callback
    ```
-   Keep the existing Threads URI: `https://localhost:3333/oauth/meta/callback`.
 5. Under **App settings → Basic**, confirm App ID and App Secret match `META_CLIENT_ID` / `META_CLIENT_SECRET`.
 6. Add yourself and dev testers under **App roles** (Administrator / Developer / Tester).
 7. Under **App Review → Permissions and Features**, ensure development access to required scopes (see §2).
@@ -302,12 +313,12 @@ Publishing is asynchronous — Meta must download and process media before publi
 
 ## 9. Smoke Test (Step 1)
 
-Prove account chain and publish before writing production OAuth/adapter code.
+Optional Graph debugging after OAuth is wired. Prefer the live SocialMCP path (`pnpm dev:api` + CLI `connect Instagram` + `publish_now`) for day-to-day checks.
 
 ### Graph API Explorer (Part A — manual, once per token)
 
 1. Open [Graph API Explorer](https://developers.facebook.com/tools/explorer/)
-2. Meta App: same app as `META_CLIENT_ID`
+2. Meta App: the Instagram app whose App ID is `META_CLIENT_ID`
 3. **User Token** (not Page Token dropdown)
 4. Generate Access Token with permissions:  
    `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`, `business_management`
