@@ -169,6 +169,11 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return aBuffer.length === bBuffer.length && timingSafeEqual(aBuffer, bBuffer);
 }
 
+/** Constant-time string compare for secrets (tokens, signatures). */
+export function safeEqual(a: string, b: string): boolean {
+  return timingSafeStringEqual(a, b);
+}
+
 function assertKeyBuffer(key: Buffer): void {
   if (!Buffer.isBuffer(key) || key.length !== keyBytes) {
     throw new EncryptionKeyError("Encryption key must be a 32-byte Buffer.");

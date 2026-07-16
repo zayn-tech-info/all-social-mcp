@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   connectedAccounts,
   platformWebhookEvents,
   type SocialMcpDatabase
 } from "@socialmcp/database";
+import { safeEqual } from "@socialmcp/crypto";
 import {
   parseThreadsWebhookPayload,
   redactWebhookPayload,
@@ -47,7 +48,7 @@ export function registerThreadsWebhookRoutes(app: Hono, database: SocialMcpDatab
     const challenge = c.req.query("hub.challenge");
     const verifyToken = getVerifyToken();
 
-    if (mode === "subscribe" && verifyToken && token === verifyToken && challenge) {
+    if (mode === "subscribe" && verifyToken && token && challenge && safeEqual(token, verifyToken)) {
       return c.text(challenge);
     }
 

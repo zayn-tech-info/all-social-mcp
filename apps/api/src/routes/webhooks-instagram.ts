@@ -6,6 +6,7 @@ import {
   platformWebhookEvents,
   type SocialMcpDatabase
 } from "@socialmcp/database";
+import { safeEqual } from "@socialmcp/crypto";
 import {
   parseInstagramWebhookPayload,
   redactInstagramWebhookPayload,
@@ -47,7 +48,7 @@ export function registerInstagramWebhookRoutes(app: Hono, database: SocialMcpDat
     const challenge = c.req.query("hub.challenge");
     const verifyToken = getVerifyToken();
 
-    if (mode === "subscribe" && verifyToken && token === verifyToken && challenge) {
+    if (mode === "subscribe" && verifyToken && token && challenge && safeEqual(token, verifyToken)) {
       return c.text(challenge);
     }
 
