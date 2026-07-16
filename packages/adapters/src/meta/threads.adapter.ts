@@ -1,5 +1,10 @@
 import type { Platform, PlatformCapability, SocialPostInput } from "@socialmcp/shared";
 import type { PlatformAdapter, ValidationResult, PublishResult, PostStatusResult } from "../base/platform-adapter.interface.js";
+import {
+  appendThreadsPublishExtras,
+  parseThreadsPublishExtras,
+  validateThreadsPublishExtras
+} from "./threads-publish-options.js";
 
 export interface ThreadsAdapterOptions {
   pollingIntervalMs?: number;
@@ -38,8 +43,24 @@ function mapHttpError(status: number, errorText: string, action: string): Error 
 export const DEFAULT_THREADS_POST_FIELDS =
   "id,media_type,text,permalink,timestamp,username,media_url,thumbnail_url,shortcode";
 
-export const DEFAULT_MEDIA_INSIGHT_METRICS = ["likes", "replies", "reposts", "quotes", "views"] as const;
-export const DEFAULT_USER_INSIGHT_METRICS = ["views", "likes", "replies", "followers_count"] as const;
+export const DEFAULT_MEDIA_INSIGHT_METRICS = [
+  "likes",
+  "replies",
+  "reposts",
+  "quotes",
+  "views",
+  "shares"
+] as const;
+export const DEFAULT_USER_INSIGHT_METRICS = [
+  "views",
+  "likes",
+  "replies",
+  "reposts",
+  "quotes",
+  "clicks",
+  "followers_count",
+  "follower_demographics"
+] as const;
 
 export interface ThreadsManagementResult<T = unknown> {
   ok: boolean;
@@ -61,6 +82,36 @@ export interface ThreadsReplyInput {
   replyToId: string;
   text: string;
   mediaUrls?: string[];
+  publishExtras?: ReturnType<typeof parseThreadsPublishExtras>;
+}
+
+export interface ThreadsListMentionsOptions {
+  limit?: number;
+  fields?: string;
+  since?: string;
+  until?: string;
+}
+
+export interface ThreadsPendingRepliesOptions {
+  approvalStatus?: "pending" | "ignored";
+  reverse?: boolean;
+  fields?: string;
+}
+
+export interface ThreadsSearchOptions {
+  q: string;
+  searchMode?: "KEYWORD" | "TAG";
+  authorUsername?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+}
+
+export interface ThreadsProfilePostsOptions {
+  limit?: number;
+  fields?: string;
+  since?: string;
+  until?: string;
 }
 
 export class ThreadsAdapter implements PlatformAdapter {
@@ -99,7 +150,7 @@ export class ThreadsAdapter implements PlatformAdapter {
         "Replies: 1000/24h; deletes: 100/24h.",
         "Carousels support a mix of up to 20 images and videos.",
         "Container status is polled every 5s for up to ~60s by default.",
-        "Management: list posts, fetch replies, reply, hide reply, delete, insights, publishing limits."
+        "Management: list posts, fetch replies, reply, hide reply, delete, insights, publishing limits, mentions, pending replies, profile discovery, keyword search."
       ]
     };
   }
@@ -109,6 +160,12 @@ export class ThreadsAdapter implements PlatformAdapter {
     const warnings: string[] = [];
     const composedText = composeThreadsText(input);
     const mediaUrls: string[] = (input.options?.mediaUrls as string[]) ?? [];
+    const publishExtras = parseThreadsPublishExtras(input.options);
+    errors.push(...validateThreadsPublishExtras(publishExtras));
+
+    if (input.options?.replyControl != null && !publishExtras.replyControl) {
+      errors.push("Invalid replyControl value for Threads publish options.");
+    }
 
     if (!composedText && mediaUrls.length === 0 && (!input.mediaAssetIds || input.mediaAssetIds.length === 0)) {
       errors.push("Threads posts require at least text, a link, or media attachments.");
@@ -169,24 +226,29 @@ export class ThreadsAdapter implements PlatformAdapter {
     try {
       const threadsUserId = await this.resolveThreadsUserId(token, platformAccountId);
       const mediaUrls: string[] = (input.options?.mediaUrls as string[]) ?? [];
+      const publishExtras = parseThreadsPublishExtras(input.options);
       let containerId = "";
 
       if (mediaUrls.length === 0) {
-        containerId = await this.createContainer(threadsUserId, token, {
+        const params: Record<string, unknown> = {
           media_type: "TEXT",
           text: composedText
-        });
+        };
+        appendThreadsPublishExtras(params, publishExtras);
+        containerId = await this.createContainer(threadsUserId, token, params);
       } else if (mediaUrls.length === 1) {
         const mediaUrl = mediaUrls[0]!;
         const isVideo =
           input.contentType === "short_video" ||
           input.contentType === "long_video" ||
           Boolean(mediaUrl.toLowerCase().match(/\.(mp4|mov)$/));
-        containerId = await this.createContainer(threadsUserId, token, {
+        const params: Record<string, unknown> = {
           media_type: isVideo ? "VIDEO" : "IMAGE",
           text: composedText,
           [isVideo ? "video_url" : "image_url"]: mediaUrl
-        });
+        };
+        appendThreadsPublishExtras(params, publishExtras);
+        containerId = await this.createContainer(threadsUserId, token, params);
       } else {
         const childrenIds: string[] = [];
 
@@ -200,11 +262,13 @@ export class ThreadsAdapter implements PlatformAdapter {
           childrenIds.push(childId);
         }
 
-        containerId = await this.createContainer(threadsUserId, token, {
+        const params: Record<string, unknown> = {
           media_type: "CAROUSEL",
           text: composedText,
           children: childrenIds
-        });
+        };
+        appendThreadsPublishExtras(params, publishExtras);
+        containerId = await this.createContainer(threadsUserId, token, params);
       }
 
       await this.pollContainerStatus(containerId, token);
@@ -359,33 +423,59 @@ export class ThreadsAdapter implements PlatformAdapter {
         errorMessage: `Reply text exceeds Threads limit of 500 characters (length: ${text.length}).`
       };
     }
+    if (input.mediaUrls && input.mediaUrls.length > 20) {
+      return {
+        ok: false,
+        errorCode: "VALIDATION_FAILED",
+        errorMessage: "Reply carousels cannot exceed 20 media items."
+      };
+    }
 
     try {
       const threadsUserId = await this.resolveThreadsUserId(token, platformAccountId);
       const mediaUrls = input.mediaUrls ?? [];
+      const publishExtras = input.publishExtras ?? {};
       let containerId = "";
 
       if (mediaUrls.length === 0) {
-        containerId = await this.createContainer(threadsUserId, token, {
+        const params: Record<string, unknown> = {
           media_type: "TEXT",
           text,
           reply_to_id: input.replyToId
-        });
+        };
+        appendThreadsPublishExtras(params, publishExtras);
+        containerId = await this.createContainer(threadsUserId, token, params);
       } else if (mediaUrls.length === 1) {
         const mediaUrl = mediaUrls[0]!;
         const isVideo = Boolean(mediaUrl.toLowerCase().match(/\.(mp4|mov)$/));
-        containerId = await this.createContainer(threadsUserId, token, {
+        const params: Record<string, unknown> = {
           media_type: isVideo ? "VIDEO" : "IMAGE",
           text,
           reply_to_id: input.replyToId,
           [isVideo ? "video_url" : "image_url"]: mediaUrl
-        });
-      } else {
-        return {
-          ok: false,
-          errorCode: "VALIDATION_FAILED",
-          errorMessage: "Reply carousels are not supported in this phase; use a single media URL or text."
         };
+        appendThreadsPublishExtras(params, publishExtras);
+        containerId = await this.createContainer(threadsUserId, token, params);
+      } else {
+        const childrenIds: string[] = [];
+        for (const url of mediaUrls) {
+          const isVideo = Boolean(url.toLowerCase().match(/\.(mp4|mov)$/));
+          const childId = await this.createContainer(threadsUserId, token, {
+            media_type: isVideo ? "VIDEO" : "IMAGE",
+            [isVideo ? "video_url" : "image_url"]: url,
+            is_carousel_item: "true"
+          });
+          childrenIds.push(childId);
+        }
+
+        const params: Record<string, unknown> = {
+          media_type: "CAROUSEL",
+          text,
+          reply_to_id: input.replyToId,
+          children: childrenIds
+        };
+        appendThreadsPublishExtras(params, publishExtras);
+        containerId = await this.createContainer(threadsUserId, token, params);
       }
 
       await this.pollContainerStatus(containerId, token);
@@ -552,6 +642,265 @@ export class ThreadsAdapter implements PlatformAdapter {
     } catch (error: unknown) {
       return this.toManagementError(error);
     }
+  }
+
+  async listMentions(
+    token: string,
+    options?: ThreadsListMentionsOptions
+  ): Promise<ThreadsManagementResult<{ data: unknown[]; paging?: unknown }>> {
+    try {
+      const url = new URL("https://graph.threads.net/v1.0/me/mentions");
+      url.searchParams.set("access_token", token);
+      url.searchParams.set("fields", options?.fields ?? DEFAULT_THREADS_POST_FIELDS);
+      if (options?.limit != null) {
+        url.searchParams.set("limit", String(options.limit));
+      }
+      if (options?.since) {
+        url.searchParams.set("since", options.since);
+      }
+      if (options?.until) {
+        url.searchParams.set("until", options.until);
+      }
+
+      const response = await fetch(url.toString(), { method: "GET" });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "list mentions");
+      }
+
+      const body = (await response.json()) as { data?: unknown[]; paging?: unknown };
+      return {
+        ok: true,
+        data: { data: body.data ?? [], paging: body.paging },
+        responsePayloadRedacted: JSON.stringify({ count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async listPendingReplies(
+    mediaId: string,
+    token: string,
+    options?: ThreadsPendingRepliesOptions
+  ): Promise<ThreadsManagementResult<{ data: unknown[]; paging?: unknown }>> {
+    try {
+      const url = new URL(
+        `https://graph.threads.net/v1.0/${encodeURIComponent(mediaId)}/pending_replies`
+      );
+      url.searchParams.set("access_token", token);
+      url.searchParams.set(
+        "fields",
+        options?.fields ??
+          "id,text,timestamp,media_product_type,media_type,shortcode,has_replies,is_reply,hide_status,reply_approval_status"
+      );
+      if (options?.approvalStatus) {
+        url.searchParams.set("approval_status", options.approvalStatus);
+      }
+      if (options?.reverse != null) {
+        url.searchParams.set("reverse", options.reverse ? "true" : "false");
+      }
+
+      const response = await fetch(url.toString(), { method: "GET" });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "list pending replies");
+      }
+
+      const body = (await response.json()) as { data?: unknown[]; paging?: unknown };
+      return {
+        ok: true,
+        data: { data: body.data ?? [], paging: body.paging },
+        responsePayloadRedacted: JSON.stringify({ count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async managePendingReply(
+    replyId: string,
+    approve: boolean,
+    token: string
+  ): Promise<ThreadsManagementResult<{ success?: boolean }>> {
+    try {
+      const url = new URL(
+        `https://graph.threads.net/v1.0/${encodeURIComponent(replyId)}/manage_pending_reply`
+      );
+      url.searchParams.set("access_token", token);
+      url.searchParams.set("approve", approve ? "true" : "false");
+
+      const response = await fetch(url.toString(), { method: "POST" });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "manage pending reply");
+      }
+
+      const body = (await response.json()) as { success?: boolean };
+      return {
+        ok: true,
+        data: body,
+        requestPayloadRedacted: JSON.stringify({ reply_id: replyId, approve }),
+        responsePayloadRedacted: JSON.stringify({ success: body.success ?? true })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async lookupProfile(
+    username: string,
+    token: string
+  ): Promise<ThreadsManagementResult<Record<string, unknown>>> {
+    try {
+      const url = new URL("https://graph.threads.net/v1.0/profile_lookup");
+      url.searchParams.set("access_token", token);
+      url.searchParams.set("username", username.replace(/^@/, ""));
+
+      const response = await fetch(url.toString(), { method: "GET" });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "profile lookup");
+      }
+
+      const body = (await response.json()) as Record<string, unknown>;
+      return {
+        ok: true,
+        data: body,
+        requestPayloadRedacted: JSON.stringify({ username }),
+        responsePayloadRedacted: JSON.stringify({ username: body.username ?? username })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async listProfilePosts(
+    username: string,
+    token: string,
+    options?: ThreadsProfilePostsOptions
+  ): Promise<ThreadsManagementResult<{ data: unknown[]; paging?: unknown }>> {
+    try {
+      const url = new URL("https://graph.threads.net/v1.0/profile_posts");
+      url.searchParams.set("access_token", token);
+      url.searchParams.set("username", username.replace(/^@/, ""));
+      url.searchParams.set("fields", options?.fields ?? DEFAULT_THREADS_POST_FIELDS);
+      if (options?.limit != null) {
+        url.searchParams.set("limit", String(options.limit));
+      }
+      if (options?.since) {
+        url.searchParams.set("since", options.since);
+      }
+      if (options?.until) {
+        url.searchParams.set("until", options.until);
+      }
+
+      const response = await fetch(url.toString(), { method: "GET" });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "list profile posts");
+      }
+
+      const body = (await response.json()) as { data?: unknown[]; paging?: unknown };
+      return {
+        ok: true,
+        data: { data: body.data ?? [], paging: body.paging },
+        requestPayloadRedacted: JSON.stringify({ username }),
+        responsePayloadRedacted: JSON.stringify({ count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async searchThreads(
+    token: string,
+    options: ThreadsSearchOptions
+  ): Promise<ThreadsManagementResult<{ data: unknown[]; paging?: unknown }>> {
+    try {
+      const url = new URL("https://graph.threads.net/v1.0/keyword_search");
+      url.searchParams.set("access_token", token);
+      url.searchParams.set("q", options.q);
+      if (options.searchMode) {
+        url.searchParams.set("search_mode", options.searchMode);
+      }
+      if (options.authorUsername) {
+        url.searchParams.set("author_username", options.authorUsername.replace(/^@/, ""));
+      }
+      if (options.since) {
+        url.searchParams.set("since", options.since);
+      }
+      if (options.until) {
+        url.searchParams.set("until", options.until);
+      }
+      if (options.limit != null) {
+        url.searchParams.set("limit", String(options.limit));
+      }
+
+      const response = await fetch(url.toString(), { method: "GET" });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "keyword search");
+      }
+
+      const body = (await response.json()) as { data?: unknown[]; paging?: unknown };
+      return {
+        ok: true,
+        data: { data: body.data ?? [], paging: body.paging },
+        requestPayloadRedacted: JSON.stringify({
+          q: options.q,
+          search_mode: options.searchMode ?? "KEYWORD"
+        }),
+        responsePayloadRedacted: JSON.stringify({ count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async getOEmbed(postUrl: string): Promise<ThreadsManagementResult<Record<string, unknown>>> {
+    try {
+      const url = new URL("https://graph.threads.net/v1.0/oembed");
+      url.searchParams.set("url", postUrl);
+
+      const response = await fetch(url.toString(), { method: "GET" });
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "oembed");
+      }
+
+      const body = (await response.json()) as Record<string, unknown>;
+      return {
+        ok: true,
+        data: body,
+        requestPayloadRedacted: JSON.stringify({ url: postUrl }),
+        responsePayloadRedacted: JSON.stringify({ type: body.type ?? "rich" })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  buildComposeIntentUrl(input: {
+    text?: string;
+    topicTag?: string;
+    replyControl?: string;
+    replyToUrl?: string;
+  }): { url: string } {
+    const url = new URL("https://www.threads.net/intent/post");
+    if (input.text?.trim()) {
+      url.searchParams.set("text", input.text.trim());
+    }
+    if (input.topicTag?.trim()) {
+      url.searchParams.set("topic_tag", input.topicTag.trim());
+    }
+    if (input.replyControl?.trim()) {
+      url.searchParams.set("reply_control", input.replyControl.trim());
+    }
+    if (input.replyToUrl?.trim()) {
+      url.searchParams.set("reply_to", input.replyToUrl.trim());
+    }
+    return { url: url.toString() };
   }
 
   private async fetchPagedCollection(

@@ -7,7 +7,9 @@ import {
   connectAccountTool,
   createDraftTool,
   deletePostTool,
+  embedThreadsPostTool,
   fetchCommentsTool,
+  fetchPendingRepliesTool,
   getAnalyticsTool,
   getPlatformLimitsTool,
   getPostStatusTool,
@@ -15,19 +17,29 @@ import {
   getScheduledPostsTool,
   hideCommentTool,
   listConnectedAccountsTool,
+  listMentionsTool,
   listPlatformsTool,
   listPostsTool,
+  listPublicProfilePostsTool,
+  lookupThreadsProfileTool,
+  moderateReplyTool,
   publishNowTool,
+  reactToPostTool,
   replyToCommentTool,
   schedulePostTool,
-  validatePostTool
+  searchThreadsTool,
+  validatePostTool,
+  buildThreadsComposeIntentTool
 } from "./service.js";
 import {
+  buildThreadsComposeIntentSchema,
   cancelScheduledPostSchema,
   connectAccountSchema,
   createDraftSchema,
   deletePostSchema,
+  embedThreadsPostSchema,
   fetchCommentsSchema,
+  fetchPendingRepliesSchema,
   getAnalyticsSchema,
   getPlatformLimitsSchema,
   getPostSchema,
@@ -35,23 +47,38 @@ import {
   getScheduledPostsSchema,
   hideCommentSchema,
   listConnectedAccountsSchema,
+  listMentionsSchema,
   listPlatformsSchema,
   listPostsSchema,
+  listPublicProfilePostsSchema,
+  lookupThreadsProfileSchema,
+  moderateReplySchema,
   publishNowSchema,
+  reactToPostSchema,
   replyToCommentSchema,
   schedulePostSchema,
+  searchThreadsSchema,
   validatePostSchema
 } from "./schemas.js";
 import type {
+  BuildThreadsComposeIntentInput,
   DeletePostInput,
+  EmbedThreadsPostInput,
   FetchCommentsInput,
+  FetchPendingRepliesInput,
   GetAnalyticsInput,
   GetPlatformLimitsInput,
   GetPostInput,
   HideCommentInput,
+  ListMentionsInput,
   ListPostsInput,
+  ListPublicProfilePostsInput,
+  LookupThreadsProfileInput,
+  ModerateReplyInput,
+  ReactToPostInput,
   ReplyToCommentInput,
   SchedulePostInput,
+  SearchThreadsInput,
   UnifiedPostInput
 } from "./schemas.js";
 
@@ -81,7 +108,7 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "validate_post",
-    "Validate unified post input, including Threads text/media HTTPS rules and LinkedIn text/link (no media) rules.",
+    "Validate unified post input for available platforms (Threads text/media HTTPS; LinkedIn text/link/one HTTPS image or video).",
     validatePostSchema,
     (input) => validatePostTool(context, input as UnifiedPostInput)
   );
@@ -137,7 +164,7 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "list_posts",
-    "List recent Threads posts for the connected account (GET /me/threads).",
+    "List recent posts for Threads (GET /me/threads) or Instagram (GET /{ig-user-id}/media). Set platform accordingly.",
     listPostsSchema,
     (input) => listPostsTool(context, input as ListPostsInput)
   );
@@ -145,7 +172,7 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "get_post",
-    "Fetch a single Threads post by platform media id.",
+    "Fetch a single Threads or Instagram media item by platform media id.",
     getPostSchema,
     (input) => getPostTool(context, input as GetPostInput)
   );
@@ -153,7 +180,7 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "fetch_comments",
-    "Fetch Threads replies or full conversation for a post (mode: replies|conversation).",
+    "Fetch comments/replies for a Threads post (mode: replies|conversation) or Instagram media comments.",
     fetchCommentsSchema,
     (input) => fetchCommentsTool(context, input as FetchCommentsInput)
   );
@@ -161,15 +188,23 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "reply_to_comment",
-    "Reply to a Threads post or reply. Requires dryRun: true or confirm: true.",
+    "Reply/comment on Threads, LinkedIn, or Instagram. Requires dryRun: true or confirm: true.",
     replyToCommentSchema,
     (input) => replyToCommentTool(context, input as ReplyToCommentInput)
   );
 
   registerTool(
     server,
+    "react_to_post",
+    "Like a LinkedIn share/ugcPost as the connected member. Requires dryRun: true or confirm: true.",
+    reactToPostSchema,
+    (input) => reactToPostTool(context, input as ReactToPostInput)
+  );
+
+  registerTool(
+    server,
     "hide_comment",
-    "Hide or unhide a Threads reply on your media. Requires dryRun: true or confirm: true.",
+    "Hide or unhide a Threads reply or Instagram comment. Requires dryRun: true or confirm: true.",
     hideCommentSchema,
     (input) => hideCommentTool(context, input as HideCommentInput)
   );
@@ -177,7 +212,7 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "delete_post",
-    "Delete a Threads post by platform media id. Requires dryRun: true or confirm: true.",
+    "Delete a Threads or Instagram media item by platform id. Requires dryRun: true or confirm: true.",
     deletePostSchema,
     (input) => deletePostTool(context, input as DeletePostInput)
   );
@@ -185,7 +220,7 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "get_analytics",
-    "Fetch Threads media and/or profile insights (scope: post|profile|both).",
+    "Fetch Threads or Instagram media/account insights (scope: post|profile|both).",
     getAnalyticsSchema,
     (input) => getAnalyticsTool(context, input as GetAnalyticsInput)
   );
@@ -193,9 +228,73 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
   registerTool(
     server,
     "get_platform_limits",
-    "Fetch Threads publishing, reply, and delete quota usage for the connected account.",
+    "Fetch publishing quota usage for Threads or Instagram (content_publishing_limit).",
     getPlatformLimitsSchema,
     (input) => getPlatformLimitsTool(context, input as GetPlatformLimitsInput)
+  );
+
+  registerTool(
+    server,
+    "list_mentions",
+    "List Threads posts where the connected user is tagged (GET /me/mentions).",
+    listMentionsSchema,
+    (input) => listMentionsTool(context, input as ListMentionsInput)
+  );
+
+  registerTool(
+    server,
+    "fetch_pending_replies",
+    "Fetch pending or ignored replies awaiting approval on a post with reply approvals enabled.",
+    fetchPendingRepliesSchema,
+    (input) => fetchPendingRepliesTool(context, input as FetchPendingRepliesInput)
+  );
+
+  registerTool(
+    server,
+    "moderate_reply",
+    "Approve or ignore a pending Threads reply. Requires dryRun: true or confirm: true.",
+    moderateReplySchema,
+    (input) => moderateReplyTool(context, input as ModerateReplyInput)
+  );
+
+  registerTool(
+    server,
+    "lookup_threads_profile",
+    "Look up a public Threads profile by username (requires threads_profile_discovery).",
+    lookupThreadsProfileSchema,
+    (input) => lookupThreadsProfileTool(context, input as LookupThreadsProfileInput)
+  );
+
+  registerTool(
+    server,
+    "list_public_profile_posts",
+    "List recent posts from a public Threads profile by username.",
+    listPublicProfilePostsSchema,
+    (input) => listPublicProfilePostsTool(context, input as ListPublicProfilePostsInput)
+  );
+
+  registerTool(
+    server,
+    "search_threads",
+    "Search public Threads posts by keyword or topic tag (requires threads_keyword_search for public results).",
+    searchThreadsSchema,
+    (input) => searchThreadsTool(context, input as SearchThreadsInput)
+  );
+
+  registerTool(
+    server,
+    "embed_threads_post",
+    "Fetch tokenless oEmbed HTML for a public Threads post URL.",
+    embedThreadsPostSchema,
+    (input) => embedThreadsPostTool(context, input as EmbedThreadsPostInput)
+  );
+
+  registerTool(
+    server,
+    "build_threads_compose_intent",
+    "Build a threads.net/intent/post URL for human handoff with optional text, topic tag, and reply control.",
+    buildThreadsComposeIntentSchema,
+    (input) => buildThreadsComposeIntentTool(context, input as BuildThreadsComposeIntentInput)
   );
 }
 

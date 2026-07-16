@@ -1,24 +1,29 @@
 # Threads Setup
 
-**Status:** Implemented (local BYOA) — publish + management
+**Status:** Implemented (local BYOA) — full Meta Threads API for connected accounts
 
-**Last verified:** 2026-07-10 (publish path + management tools + capability sync)
+**Last verified:** 2026-07-15 (spec 0002 — publish extras, mentions, moderation, discovery, webhooks)
 
-Threads is the first live SocialMCP connector. OAuth connect, token encryption, text/media publish, schedule + worker publish, status checks, and **management tools** (list posts, replies, reply/hide, delete, insights, publishing limits) are implemented for local/self-hosted use. LinkedIn Personal (Phase 7) is also available as a **publish assistant** — see [`linkedin.md`](linkedin.md).
+Threads is the most complete SocialMCP connector. OAuth connect, token encryption, publish/schedule, management, mentions, reply approvals, profile discovery, keyword search, webhook ingest, and utility MCP tools are implemented for local/self-hosted and future SaaS agent use.
 
 ### What works today
 - `connect_account` / CLI `socialmcp connect threads` (PKCE + HTTPS localhost callback)
 - Encrypted token storage + near-expiry refresh (≥24h old, within 7 days of expiry)
 - `validate_post`, `publish_now` (live), `schedule_post` + `pnpm dev:worker`
+- Publish options: `topicTag`, `replyControl`, `enableReplyApprovals`, `supplementalText` / `textAttachment`
 - `get_post_status` (local rows + live Threads lookup when `platformPostId` exists)
 - Media via **public HTTPS URLs only** (`options.mediaUrls` or `mediaAssets.publicUrl`)
 - Management: `list_posts`, `get_post`, `fetch_comments`, `reply_to_comment`, `hide_comment`, `delete_post`, `get_analytics`, `get_platform_limits`
+- Mentions and moderation: `list_mentions`, `fetch_pending_replies`, `moderate_reply`
+- Discovery/search: `lookup_threads_profile`, `list_public_profile_posts`, `search_threads`
+- Utilities: `embed_threads_post`, `build_threads_compose_intent`
+- Webhooks: `GET/POST /webhooks/threads` → `platform_webhook_events` (worker marks processed)
 
 ### Not in this pass
 - Local media upload/CDN hosting
 - Native Threads scheduling (SocialMCP worker schedules instead)
-- Mentions listing MCP tool (`threads_manage_mentions` is requested on OAuth; `list_mentions` not shipped yet)
-- Webhooks
+- Ghost posts
+- Autonomous webhook-driven replies (operator agent is a later product slice)
 
 ## Official Docs Verified
 
@@ -31,18 +36,19 @@ Threads is the first live SocialMCP connector. OAuth connect, token encryption, 
 
 ## Required Environment Variables
 
-SocialMCP expects the developer's Meta Developer App credentials to be configured in `.env`:
+SocialMCP expects the developer's Threads app credentials to be configured in `.env`:
 
 ```env
-META_CLIENT_ID=your-meta-app-client-id
-META_CLIENT_SECRET=your-meta-app-client-secret
-META_REDIRECT_URI=https://localhost:3333/oauth/meta/callback
+THREADS_CLIENT_ID=your-threads-app-client-id
+THREADS_CLIENT_SECRET=your-threads-app-client-secret
+THREADS_REDIRECT_URI=https://localhost:3333/oauth/meta/callback
+THREADS_WEBHOOK_VERIFY_TOKEN=optional-shared-secret-for-webhook-subscribe
 SSL_KEY_PATH=./localhost-key.pem
 SSL_CERT_PATH=./localhost.pem
 TOKEN_ENCRYPTION_KEY=base64-encoded-32-byte-key
 ```
 
-*Note: The `META_REDIRECT_URI` must match the registered Valid OAuth Redirect URIs in the Meta App Dashboard settings exactly. Meta currently requires `https://` even for localhost.*
+*Note: Prefer `THREADS_*` credentials (separate Meta Developer app from Instagram). Legacy fallback: `META_CLIENT_ID` / `META_CLIENT_SECRET` / `META_REDIRECT_URI`. The redirect URI must match the Meta App Dashboard exactly (`https://` required even for localhost). Webhook callback: `https://localhost:3333/webhooks/threads` (or your public HTTPS URL in production).*
 
 ---
 
@@ -56,7 +62,7 @@ Redirect the user to the Threads authorization page:
 - **Parameters:**
   - `client_id`: Your Meta App ID (stored in `META_CLIENT_ID`)
   - `redirect_uri`: Target callback route (`META_REDIRECT_URI`)
-  - `scope`: `threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies,threads_manage_mentions,threads_manage_insights,threads_delete`
+  - `scope`: `threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies,threads_manage_mentions,threads_manage_insights,threads_delete,threads_profile_discovery,threads_keyword_search`
     (SocialMCP constant `THREADS_OAUTH_SCOPE_STRING`)
   - `response_type`: `code`
   - `state`: CSRF/session state
@@ -102,11 +108,33 @@ Refresh an active long-lived token (extends its validity by 60 days):
 
 *   **`threads_read_replies`**: Read replies / conversations on the user’s posts.
 *   **`threads_manage_replies`**: Create replies (`reply_to_id`), hide/unhide replies, reply approvals.
-*   **`threads_manage_mentions`**: List posts where the user is tagged (`GET /{user-id}/mentions`); OAuth requested, dedicated MCP tool not shipped yet.
+*   **`threads_manage_mentions`**: List posts where the user is tagged (`GET /me/mentions` via `list_mentions` MCP tool).
 *   **`threads_manage_insights`**: Media + user insights (likes, replies, views, followers, etc.).
 *   **`threads_delete`**: Delete the authenticated user’s own posts.
+*   **`threads_profile_discovery`**: Public profile lookup (`lookup_threads_profile`, `list_public_profile_posts`).
+*   **`threads_keyword_search`**: Keyword / topic tag search (`search_threads`).
 
-*Note: Testers can grant these in Development Mode. Non-tester users require Meta App Review + published app for each permission.*
+*Note: Testers can grant these in Development Mode. Non-tester users require Meta App Review + Advanced Access for each permission. Discovery/search without Advanced Access is limited (official Meta accounts for lookup; own posts for keyword search). Webhooks also require business verification.*
+
+### App Review / MCP tool permission matrix
+
+| MCP tool / feature | Permissions |
+|---|---|
+| `publish_now` / `schedule_post` / `validate_post` | `threads_basic`, `threads_content_publish` |
+| `list_posts` / `get_post` | `threads_basic` |
+| `fetch_comments` | `threads_basic`, `threads_read_replies` |
+| `reply_to_comment` | `threads_basic`, `threads_content_publish`, `threads_manage_replies` |
+| `hide_comment` / `fetch_pending_replies` / `moderate_reply` | `threads_manage_replies` |
+| `list_mentions` | `threads_basic`, `threads_manage_mentions` |
+| `delete_post` | `threads_basic`, `threads_delete` |
+| `get_analytics` | `threads_basic`, `threads_manage_insights` |
+| `get_platform_limits` | `threads_basic` (+ publish/reply/delete as applicable) |
+| `lookup_threads_profile` / `list_public_profile_posts` | `threads_basic`, `threads_profile_discovery` |
+| `search_threads` | `threads_basic`, `threads_keyword_search` |
+| `embed_threads_post` / `build_threads_compose_intent` | none (tokenless / URL builder) |
+| Webhooks (`/webhooks/threads`) | matching field scopes + Advanced Access + business verification |
+
+**Reconnect required:** After SocialMCP adds scopes, run `connect_account` / `socialmcp connect threads` again so the stored token includes them.
 
 ---
 
@@ -135,13 +163,23 @@ Refresh an active long-lived token (extends its validity by 60 days):
 - [Delete posts](https://developers.facebook.com/documentation/threads/posts/delete-posts) (updated Jul 22, 2025)
 - [Insights](https://developers.facebook.com/documentation/threads/insights) (updated Jan 30, 2026)
 - [Overview / rate limits](https://developers.facebook.com/docs/threads/overview/)
-- [Webhooks](https://developers.facebook.com/docs/threads/webhooks/) (optional later: `replies`, `delete`)
+- [Webhooks](https://developers.facebook.com/docs/threads/webhooks/) (`replies`, `mentions`, `publish`, `delete` — wired at `POST /webhooks/threads`)
+- [Keyword search](https://developers.facebook.com/docs/threads/keyword-search/)
+- [Profile discovery](https://developers.facebook.com/docs/threads/threads-profiles/)
+- [Text attachments](https://developers.facebook.com/documentation/threads/create-posts/text-attachments)
 
-### Out of scope for Phase 6.5 (optional later)
-- Public profile discovery (`threads_profile_discovery`) — not needed for “manage my account”
-- Keyword search / mentions — agent discovery features later
-- Webhooks — nice for SaaS realtime; not required for MCP tool MVP
-- Ghost posts — niche; defer
+### Shipped beyond Phase 6.5 (spec 0002)
+
+- Mentions (`list_mentions`), reply approvals (`fetch_pending_replies`, `moderate_reply`)
+- Publish extras: `topic_tag`, `reply_control`, `enable_reply_approvals`, `text_attachment`, reply carousels
+- Profile discovery and keyword search MCP tools (new OAuth scopes; reconnect required)
+- Webhook ingest + worker processing
+- oEmbed and web intent URL builder utilities
+
+### Still deferred (not Meta API gaps)
+
+- Ghost posts — niche; not wired
+- Local media CDN — product infrastructure; Meta still requires public HTTPS URLs
 
 ### Media insights metrics (post-level)
 `views`, `likes`, `replies`, `reposts`, `quotes`, `shares` (some marked in-development by Meta)

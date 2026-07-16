@@ -100,9 +100,11 @@ export const threadsCapability: PlatformCapability = {
     "Links are appended to post text for TEXT containers.",
     "Rate limit: 250 API-published posts per 24-hour moving window; replies 1000/24h; deletes 100/24h.",
     "Scheduling is handled by the local SocialMCP worker (not Threads native scheduling).",
-    "Management MCP tools: list_posts, get_post, fetch_comments, reply_to_comment, hide_comment, delete_post, get_analytics, get_platform_limits.",
-    "High-impact tools (reply/hide/delete) require dryRun: true or confirm: true.",
-    "OAuth includes threads_manage_mentions; dedicated list_mentions tool not shipped yet."
+    "Management MCP tools: list_posts, get_post, fetch_comments, reply_to_comment, hide_comment, delete_post, get_analytics, get_platform_limits, list_mentions, fetch_pending_replies, moderate_reply, lookup_threads_profile, list_public_profile_posts, search_threads, embed_threads_post, build_threads_compose_intent.",
+    "Publish options: topicTag, replyControl, enableReplyApprovals, supplementalText (or textAttachment object).",
+    "High-impact tools (reply/hide/delete/moderate_reply) require dryRun: true or confirm: true.",
+    "OAuth includes threads_profile_discovery and threads_keyword_search; reconnect after scope changes.",
+    "Webhooks: POST /webhooks/threads stores replies/mentions/publish/delete events for the worker."
   ]
 };
 
@@ -117,22 +119,23 @@ export const linkedinPersonalCapability: PlatformCapability = {
   supportsLongVideo: true,
   supportsSchedulingNatively: false,
   supportsAnalytics: false,
-  supportsComments: false,
-  supportsReplies: false,
+  supportsComments: true,
+  supportsReplies: true,
   supportsDelete: false,
   requiresPublicMediaUrl: true,
   maxTextLength: 3000,
   maxMediaItems: 1,
   notes: [
-    "Available: personal publish via Share on LinkedIn (ugcPosts) + OpenID Connect.",
+    "Self-serve Share on LinkedIn + OpenID Connect only (not Community Management / partner APIs).",
     "OAuth scopes (space-delimited): openid profile email w_member_social.",
-    "MCP tools: connect_account, validate_post, publish_now, schedule_post; get_post_status from local logs.",
+    "Publish: connect_account, validate_post, publish_now, schedule_post; options.visibility PUBLIC|CONNECTIONS; articleTitle/articleDescription; mediaTitle/mediaDescription.",
+    "Engage: reply_to_comment (comment), react_to_post (like).",
+    "get_post_status is local publish_logs only (r_member_social restricted).",
+    "No list/read/delete/insights/webhooks/Company Pages on self-serve.",
     "Media: one public HTTPS image or video → registerUpload + binary PUT + ugcPosts (caption required).",
-    "No list/read/management (r_member_social is restricted).",
-    "Company Pages are out of scope for this connector.",
     "Scheduling via SocialMCP worker (not LinkedIn native).",
     "Share on LinkedIn rate limit: 150 member requests / day.",
-    "See docs/platform-setup/linkedin.md and docs/plans/linkedin_personal_phase_7.md."
+    "See docs/platform-setup/linkedin.md and docs/specs/0003-linkedin-self-serve-surface.md."
   ]
 };
 
@@ -142,24 +145,27 @@ export const instagramCapability: PlatformCapability = {
   supportsText: false,
   supportsLinks: true,
   supportsImages: true,
-  supportsCarousel: false,
-  supportsShortVideo: false,
-  supportsLongVideo: false,
+  supportsCarousel: true,
+  supportsShortVideo: true,
+  supportsLongVideo: true,
   supportsSchedulingNatively: false,
-  supportsAnalytics: false,
-  supportsComments: false,
-  supportsReplies: false,
-  supportsDelete: false,
+  supportsAnalytics: true,
+  supportsComments: true,
+  supportsReplies: true,
+  supportsDelete: true,
   requiresPublicMediaUrl: true,
   maxTextLength: 2200,
-  maxMediaItems: 1,
+  maxMediaItems: 10,
   notes: [
     "Requires Instagram Business or Creator account linked to a Facebook Page.",
-    "OAuth: Facebook Login on the same Meta app as Threads (business_management required for many Pages).",
-    "v1: single JPEG image + caption via Graph API container publish.",
-    "Media must be a public HTTPS URL.",
-    "Scheduling via SocialMCP worker.",
-    "See docs/platform-setup/instagram.md."
+    "OAuth: Facebook Login on Instagram Meta app (META_*; separate from THREADS_*).",
+    "Scopes include content publish, manage comments, manage insights, pages, business_management.",
+    "Publish: IMAGE, VIDEO, REELS, CAROUSEL (≤10), STORIES (options.instagramProduct=STORIES).",
+    "Management: list/get media, comments, reply/hide/delete, insights, content_publishing_limit.",
+    "Webhooks: GET/POST /webhooks/instagram (INSTAGRAM_WEBHOOK_VERIFY_TOKEN).",
+    "Media must be public HTTPS URLs. Scheduling via SocialMCP worker.",
+    "Not in scope: DMs, shopping, Facebook Pages publisher.",
+    "See docs/platform-setup/instagram.md and docs/specs/0004-instagram-full-graph.md."
   ]
 };
 
@@ -175,3 +181,5 @@ export const platformCapabilities: PlatformCapability[] = platforms.map((platfor
   }
   return plannedCapability(platform);
 });
+
+export * from "./jwt.js";

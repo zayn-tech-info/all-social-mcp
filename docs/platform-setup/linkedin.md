@@ -1,14 +1,27 @@
 # LinkedIn Personal Setup
 
-**Status:** Phase 7 complete (2026-07-10) — available for publish + schedule
+**Status:** Spec 0003 complete (2026-07-15) — self-serve publish + engage available
 
-**Last verified:** 2026-07-10
+**Last verified:** 2026-07-15
 
-LinkedIn Personal is the second SocialMCP connector. **Shipped:** connect, validate, publish (text / ARTICLE / one image or video with caption), and schedule via worker. Capability status is **`available`**.
+LinkedIn Personal is SocialMCP’s second connector. **Shipped:** connect, validate, publish (text / ARTICLE / one image or video), schedule via worker, comment, and like — all on **self-serve** Sign In with LinkedIn (OIDC) + Share on LinkedIn (`w_member_social`). Capability status is **`available`**.
 
 ### Product expectation
 
-This connector is a **publish assistant** (connect → validate → publish/schedule), not a full LinkedIn management surface. There is no list/read/comments/delete/insights (`r_member_social` is restricted). Company Pages are out of scope. Do not claim Threads-level management on LinkedIn.
+This connector is a **publish + engage assistant**, not a full LinkedIn account manager. There is no list/read/live status/delete/insights (`r_member_social` is closed/restricted). Company Pages and Community Management are out of scope. Do not claim Threads-level management on LinkedIn.
+
+### What works today
+- `connect_account` / CLI connect `linkedin_personal`
+- `validate_post`, `publish_now`, `schedule_post` + worker
+- Publish options: `visibility` (`PUBLIC`|`CONNECTIONS`), `articleTitle`/`articleDescription`, `mediaTitle`/`mediaDescription`
+- `reply_to_comment` (comment as member) and `react_to_post` (like)
+- `get_post_status` from local `publish_logs` only
+
+### Not available (restricted / partner)
+- List or fetch own posts live
+- Delete, insights, mentions, webhooks
+- Company Page posting
+- Marketing `/rest/posts` (Community Management)
 
 ### Quick start (Node 22 wrappers)
 

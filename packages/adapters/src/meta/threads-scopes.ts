@@ -6,7 +6,9 @@ export const THREADS_OAUTH_SCOPES = [
   "threads_manage_replies",
   "threads_manage_mentions",
   "threads_manage_insights",
-  "threads_delete"
+  "threads_delete",
+  "threads_profile_discovery",
+  "threads_keyword_search"
 ] as const;
 
 export type ThreadsOAuthScope = (typeof THREADS_OAUTH_SCOPES)[number];

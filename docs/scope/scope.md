@@ -11,7 +11,7 @@ An AI social media manager for non technical business owners. They talk in plain
 |---|---------|-------|--------|
 | 1 | SocialMCP core layer | Foundation | existing |
 | 2 | MCP reliability and platform safety fixes | Foundation | existing |
-| 3 | Multi tenant identity and data isolation | Foundation | planned |
+| 3 | Multi tenant identity and data isolation | Foundation | done |
 | 4 | Product database for hosted SaaS | Foundation | planned |
 | 5 | Orchestration backend skeleton | Slice 1 | planned |
 | 6 | Thin web OAuth and account connect | Slice 1 | planned |
@@ -24,7 +24,7 @@ An AI social media manager for non technical business owners. They talk in plain
 | 13 | Web product UI | Slice 2 | planned |
 | 14 | Structured memory and correction loop | Slice 3 | planned |
 | 15 | Autonomous mode and trust threshold | Slice 3 | planned |
-| 16 | Platform webhooks and comment handling | Deferred | planned |
+| 16 | Platform webhooks and comment handling | Deferred | partial (Threads + Instagram webhooks ingested; autonomous reply deferred) |
 | 17 | Video and image generation pipeline | Deferred | planned |
 | 18 | Facebook Pages adapter | Deferred | planned |
 | 19 | Analytics and trend detection | Deferred | planned |
@@ -35,7 +35,7 @@ An AI social media manager for non technical business owners. They talk in plain
 ### 1. SocialMCP core layer · existing
 
 MCP server, platform adapters, OAuth callback API, CLI, worker, shared packages. Developers can plug agents into social tools today in local BYOA mode.
-**Done when:** already shipped for Threads (full) and LinkedIn Personal (publish).
+**Done when:** already shipped for Threads (full Meta API) and LinkedIn Personal (self-serve publish + engage).
 code in `apps/mcp-server/`, `apps/worker/`, `apps/api/`, `packages/adapters/`
 
 ### 2. MCP reliability and platform safety fixes · existing
@@ -46,11 +46,20 @@ code in `apps/mcp-server/src/tools/`, `packages/adapters/src/registry.ts`, `apps
 
 ## Foundation (to build)
 
-### 3. Multi tenant identity and data isolation · full
+### 3. Multi tenant identity and data isolation · full · done
 
 Replace `user_local_default` with real per user context on every tool call, OAuth session, post, schedule, and publish log. Prerequisite for the hosted product and for Instagram at scale.
 **Done when:** every data row and tool handler resolves `userId` from authenticated context; two users cannot read or publish to each other's accounts; local BYOA dev mode still works with an explicit dev user.
-- [ ] Design it (spec): `/architect multi tenant identity and data isolation`
+**Spec:** [0005](../specs/0005-multi-tenant-identity.md)
+**Code:** `apps/mcp-server/src/lib/context.ts`, `packages/database/src/schema.ts`, `packages/oauth/`, `apps/api/`, `apps/worker/`
+- [x] Design it (spec): `/architect multi tenant identity and data isolation`
+- [x] Build it: /develop multi tenant identity and data isolation
+  - [x] Migration: users.status + oauth_sessions.userId (AC-1, AC-3)
+  - [x] ToolContext userId + JWT helpers + local env identity (AC-1, AC-6)
+  - [x] Scope MCP/OAuth/worker queries by userId (AC-2, AC-3, AC-4)
+  - [x] Two user isolation tests + BYOA regression (AC-5)
+- [x] Verify it: /check verify multi tenant identity and data isolation
+- [x] Test it: /test multi tenant identity and data isolation
 
 ### 4. Product database for hosted SaaS · needs a decision
 
@@ -77,18 +86,13 @@ Minimal web surface for platform OAuth consent. Users can start connect from the
 
 ### 7. Instagram publish adapter · full · done
 
-Instagram publishing through official Graph API for business or creator accounts. Register in adapter registry with publishability guards like Threads and LinkedIn.
-**Done when:** `validate_post`, `publish_now`, and scheduled publish via worker succeed for Instagram for a connected account; planned platform status becomes `available` only when adapter is complete.
-**Spec:** [0001](../specs/0001-instagram-publish-adapter.md)
-**Code:** `packages/adapters/src/meta/instagram*.ts`, `apps/api/src/routes/oauth.ts`, `apps/mcp-server/src/lib/platforms.ts`, `apps/worker/src/process-due.ts`
-- [x] Design it (spec): `/architect Instagram publish adapter`
-- [x] Build it: /develop Instagram publish adapter
-  - [x] OAuth connect, scopes, and Page token resolution (AC-1, AC-6, AC-7, AC-9)
-  - [x] Image only adapter, registry, and shared capabilities (AC-2, AC-3, AC-8)
-  - [x] MCP publish tools and worker scheduling (AC-4, AC-5, AC-10)
-  - [x] Unit tests and mocked Graph publish flow (AC-2 through AC-8)
-- [x] Verify it: /check verify Instagram publish adapter
-- [x] Test it: /test Instagram publish adapter
+Instagram Graph via Facebook Login for business or creator accounts: IMAGE / VIDEO / REELS / CAROUSEL / STORIES publish, media+comment management, insights, limits, and webhooks.
+**Done when:** MCP publish and management tools work for a connected Instagram account; capability flags match Graph surface (excluding DMs/shopping/Pages).
+**Specs:** [0001](../specs/0001-instagram-publish-adapter.md) (v1 image), [0004](../specs/0004-instagram-full-graph.md) (full Graph)
+**Code:** `packages/adapters/src/meta/instagram*.ts`, `apps/api/src/routes/oauth.ts`, `apps/api/src/routes/webhooks-instagram.ts`, `apps/mcp-server/src/lib/platforms.ts`, `apps/worker/src/process-due.ts`
+- [x] Design it (spec): `/architect Instagram publish adapter` + full Graph expansion
+- [x] Build it: image Tracer Bullet + VIDEO/REELS/carousel/Stories + management MCP + webhooks
+- [x] Verify/test: unit + MCP mocked Graph routing
 
 ### 8. Review mode publish loop · medium
 

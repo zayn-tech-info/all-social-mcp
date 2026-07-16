@@ -1,5 +1,5 @@
 import { connectedAccounts, getValidLinkedInTokenForAccount, getValidThreadsTokenForAccount, getValidInstagramTokenForAccount, type SocialMcpDatabase } from "@socialmcp/database";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   isPublishablePlatform,
   listUnavailablePlatforms,
@@ -13,6 +13,7 @@ import type { Platform } from "@socialmcp/shared";
 import { ToolSafetyError } from "./safety.js";
 import type { UnifiedPostInput } from "../tools/schemas.js";
 import { collectOptionMediaUrls } from "./media.js";
+import type { ToolContext } from "./context.js";
 
 export function assertPublishablePlatforms(targetPlatforms: Platform[]): void {
   const unavailable = listUnavailablePlatforms(targetPlatforms);
@@ -60,7 +61,7 @@ function activeAccountsForPlatform(
 }
 
 export async function resolveAccountsForPlatforms(
-  context: { database: SocialMcpDatabase },
+  context: Pick<ToolContext, "database" | "userId">,
   targetPlatforms: Platform[],
   connectedAccountId?: string,
   connectedAccountIds: Partial<Record<Platform, string>> = {}
@@ -76,7 +77,7 @@ export async function resolveAccountsForPlatforms(
   const allActiveRows = await context.database.db
     .select()
     .from(connectedAccounts)
-    .where(eq(connectedAccounts.status, "active"));
+    .where(and(eq(connectedAccounts.status, "active"), eq(connectedAccounts.userId, context.userId)));
 
   const result = new Map<Platform, { id: string; platform: string; platformUsername?: string | null }>();
 
@@ -87,7 +88,12 @@ export async function resolveAccountsForPlatforms(
       const [account] = await context.database.db
         .select()
         .from(connectedAccounts)
-        .where(eq(connectedAccounts.id, explicitId))
+        .where(
+          and(
+            eq(connectedAccounts.id, explicitId),
+            eq(connectedAccounts.userId, context.userId)
+          )
+        )
         .limit(1);
 
       if (!account || account.platform !== platform || account.status !== "active") {
@@ -172,7 +178,18 @@ export function inferContentTypeForPlatform(platform: Platform, input: UnifiedPo
   }
 
   if (platform === "instagram") {
-    if (mediaCount >= 1) {
+    if (mediaCount > 1) {
+      return "carousel";
+    }
+    if (mediaCount === 1) {
+      const urls = collectOptionMediaUrls(input.options);
+      const first = urls[0]?.toLowerCase() ?? "";
+      if (/\.(mp4|mov|m4v)(\?|$)/.test(first) || input.contentType === "short_video") {
+        return "short_video";
+      }
+      if (input.contentType === "long_video") {
+        return "long_video";
+      }
       return "image";
     }
     return "text";

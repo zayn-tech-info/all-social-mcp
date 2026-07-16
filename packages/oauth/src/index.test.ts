@@ -18,8 +18,18 @@ function createInMemorySessionService() {
   const database = createDb(":memory:");
 
   database.sqlite.exec(`
+    CREATE TABLE users (
+      id text PRIMARY KEY NOT NULL,
+      email text,
+      display_name text,
+      status text DEFAULT 'active' NOT NULL,
+      created_at text DEFAULT CURRENT_TIMESTAMP NOT NULL,
+      updated_at text DEFAULT CURRENT_TIMESTAMP NOT NULL
+    );
+    INSERT INTO users (id, display_name, status) VALUES ('user_local_default', 'Local', 'active');
     CREATE TABLE oauth_sessions (
       id text PRIMARY KEY NOT NULL,
+      user_id text NOT NULL REFERENCES users(id) ON DELETE cascade,
       provider text NOT NULL,
       platform text NOT NULL,
       state_hash text NOT NULL,
@@ -34,6 +44,7 @@ function createInMemorySessionService() {
     CREATE UNIQUE INDEX oauth_sessions_state_hash_unique ON oauth_sessions (state_hash);
     CREATE INDEX oauth_sessions_provider_status_idx ON oauth_sessions (provider, status);
     CREATE INDEX oauth_sessions_expires_at_idx ON oauth_sessions (expires_at);
+    CREATE INDEX oauth_sessions_user_idx ON oauth_sessions (user_id);
   `);
 
   return {
@@ -121,7 +132,8 @@ describe("OAuth session service", () => {
       const session = await service.create({
         provider: "mock",
         platform: "threads",
-        redirectUri: "http://localhost:3333/oauth/mock/callback"
+        redirectUri: "http://localhost:3333/oauth/mock/callback",
+        userId: "user_local_default"
       });
 
       const consumed = await service.consume({
@@ -144,7 +156,8 @@ describe("OAuth session service", () => {
       const session = await service.create({
         provider: "mock",
         platform: "threads",
-        redirectUri: "http://localhost:3333/oauth/mock/callback"
+        redirectUri: "http://localhost:3333/oauth/mock/callback",
+        userId: "user_local_default"
       });
 
       await service.consume({ provider: "mock", state: session.state });
@@ -165,6 +178,7 @@ describe("OAuth session service", () => {
         provider: "mock",
         platform: "threads",
         redirectUri: "http://localhost:3333/oauth/mock/callback",
+        userId: "user_local_default",
         ttlMs: -1
       });
 
@@ -183,12 +197,57 @@ describe("OAuth session service", () => {
       const session = await service.create({
         provider: "mock",
         platform: "threads",
-        redirectUri: "http://localhost:3333/oauth/mock/callback"
+        redirectUri: "http://localhost:3333/oauth/mock/callback",
+        userId: "user_local_default"
       });
 
       await expect(service.consume({ provider: "other", state: session.state })).rejects.toMatchObject({
         code: "OAUTH_SESSION_NOT_FOUND"
       });
+    } finally {
+      database.close();
+    }
+  });
+
+  // covers: AC-3
+  it("stores the creating userId on the oauth session row", async () => {
+    const { database, service } = createInMemorySessionService();
+
+    try {
+      database.sqlite.exec(
+        `INSERT INTO users (id, display_name, status) VALUES ('user_a', 'User A', 'active')`
+      );
+      const session = await service.create({
+        provider: "mock",
+        platform: "threads",
+        redirectUri: "http://localhost:3333/oauth/mock/callback",
+        userId: "user_a"
+      });
+
+      const row = database.sqlite
+        .prepare("SELECT user_id FROM oauth_sessions WHERE id = ?")
+        .get(session.id) as { user_id: string };
+
+      expect(session.userId).toBe("user_a");
+      expect(row.user_id).toBe("user_a");
+    } finally {
+      database.close();
+    }
+  });
+
+  // covers: AC-3
+  it("rejects create when userId is missing", async () => {
+    const { database, service } = createInMemorySessionService();
+
+    try {
+      await expect(
+        service.create({
+          provider: "mock",
+          platform: "threads",
+          redirectUri: "http://localhost:3333/oauth/mock/callback",
+          userId: "   "
+        })
+      ).rejects.toMatchObject({ code: "OAUTH_USER_REQUIRED" });
     } finally {
       database.close();
     }
@@ -210,7 +269,8 @@ describe("OAuth callback handler", () => {
             provider: "mock",
             platform: "threads",
             pkceVerifier: "verifier",
-            redirectUri: "http://localhost:3333/oauth/mock/callback"
+            redirectUri: "http://localhost:3333/oauth/mock/callback",
+            userId: "user_local_default"
           };
         }
       }
@@ -223,6 +283,7 @@ describe("OAuth callback handler", () => {
       sessionId: "session_123",
       pkceVerifier: "verifier",
       redirectUri: "http://localhost:3333/oauth/mock/callback",
+      userId: "user_local_default",
       code: "auth-code"
     });
   });

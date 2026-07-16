@@ -1,30 +1,31 @@
 # Instagram Setup
 
-**Status:** Available (v1 image publish) — Spec [0001](../specs/0001-instagram-publish-adapter.md) Accepted
+**Status:** Available (full Graph Content Publishing + management) — Specs [0001](../specs/0001-instagram-publish-adapter.md) (image Tracer Bullet), [0004](../specs/0004-instagram-full-graph.md) (full expansion) Accepted
 
-**Last verified:** 2026-07-13 (live connect + publish + worker schedule + token refresh)
+**Last verified:** 2026-07-15 (unit/MCP mocked Graph; prior live connect/publish 2026-07-13)
 
-Instagram is the third SocialMCP connector (after Threads and LinkedIn Personal). **v1 ships** connect, validate, publish now, and schedule via the local worker for a **single public HTTPS JPEG** plus caption.
+Instagram is the third SocialMCP connector (after Threads and LinkedIn Personal). Agents can connect a Business/Creator account via **Facebook Login** (`META_*` — separate Meta app from Threads), then publish IMAGE / VIDEO / REELS / CAROUSEL / STORIES, manage comments, read insights/limits, and ingest webhooks.
 
 ### Product expectation
 
-This connector is a **publish assistant** (connect → validate → publish/schedule), not a full Instagram management surface. Comments, insights, DMs, and Stories are deferred. **Instagram cannot publish text-only posts** — every post requires an image or video (v1: one image).
+Publish and light management surface for SaaS agents (not DMs, shopping, or Facebook Pages as a publisher). **Instagram cannot publish text-only posts** — every post needs media. Stay on Facebook Login; do not mix `THREADS_*` credentials.
 
 ### What works today
 
 - CLI: `bash ./scripts/with-node22.sh pnpm --filter @socialmcp/cli dev connect instagram`
-- MCP: `connect_account`, `validate_post`, `publish_now`, `schedule_post`; `get_post_status` from local `publish_logs`
-- Worker: `pnpm dev:worker` publishes due Instagram rows
-- Step 1 smoke scripts remain useful for Graph debugging: `pnpm smoke:instagram-step1`, `pnpm smoke:instagram-step1:lookup`
-- Verified against **@zayntechinfo** linked to Facebook Page **Zayn Tech** (see [Step 1 results](../plans/instagram_step1_results.md))
+- MCP publish: `connect_account`, `validate_post`, `publish_now`, `schedule_post`
+- MCP manage: `list_posts`, `get_post`, `fetch_comments`, `reply_to_comment`, `hide_comment`, `delete_post`, `get_analytics`, `get_platform_limits` with `platform: "instagram"`
+- `get_post_status` live Graph lookup when a platform media id exists
+- Webhooks: `GET/POST /webhooks/instagram` → `platform_webhook_events` (`INSTAGRAM_WEBHOOK_VERIFY_TOKEN`)
+- Worker: `pnpm dev:worker` publishes due rows and marks unprocessed webhook events
+- Options: `mediaType` (`IMAGE`|`VIDEO`|`REELS`), `instagramProduct` (`FEED`|`STORIES`), `mediaUrls` (carousel ≤10)
+- Verified historically against **@zayntechinfo** / Page **Zayn Tech** (see [Step 1 results](../plans/instagram_step1_results.md))
 
-### Deferred (not in v1)
+### Out of scope
 
-- Video / Reels publish
-- Carousel (up to 10 items)
-- Comments, replies, delete, insights
-- `get_platform_limits` for Instagram (`content_publishing_limit`)
-- Live Graph lookup in `get_post_status` (local logs only)
+- Instagram Messaging/DMs, Shopping/product tags, hashtag/public discovery
+- Facebook Pages publisher (scope feature #18)
+- Instagram Login / `instagram_business_*` scopes
 
 ---
 
@@ -40,6 +41,7 @@ Verification status:
 
 ```text
 Verified 2026-07-13 via Step 1 smoke + live SocialMCP connect/publish/worker (Graph API v21.0).
+Full Graph expansion covered by unit tests (2026-07-15) per spec 0004.
 Login path: Facebook Login on graph.facebook.com (Instagram Meta Developer app).
 Threads uses a separate Meta Developer app (THREADS_* credentials).
 ```
@@ -56,21 +58,14 @@ META_CLIENT_ID=your-instagram-meta-app-client-id
 META_CLIENT_SECRET=your-instagram-meta-app-client-secret
 INSTAGRAM_REDIRECT_URI=https://localhost:3333/oauth/instagram/callback
 INSTAGRAM_GRAPH_API_VERSION=v21.0
-
-# Threads (separate app — not used for Instagram)
-# THREADS_CLIENT_ID=
-# THREADS_CLIENT_SECRET=
-# THREADS_REDIRECT_URI=https://localhost:3333/oauth/meta/callback
-
-TOKEN_ENCRYPTION_KEY=base64-encoded-32-byte-key
-SSL_KEY_PATH=./localhost-key.pem
-SSL_CERT_PATH=./localhost.pem
+INSTAGRAM_WEBHOOK_VERIFY_TOKEN=your-verify-token
 ```
 
 Notes:
 
 - `INSTAGRAM_REDIRECT_URI` must match **Valid OAuth Redirect URIs** under Facebook Login in the **Instagram** Meta app dashboard exactly.
 - Use **HTTPS** for the Instagram callback (`https://localhost:3333/...`), same local TLS pattern as LinkedIn.
+- `INSTAGRAM_WEBHOOK_VERIFY_TOKEN` must match the verify token configured in the Meta app Instagram webhook subscription. HMAC uses `META_CLIENT_SECRET`.
 - Step 1 smoke-test-only vars (do not commit tokens): `INSTAGRAM_SMOKE_TEST_TOKEN`, `INSTAGRAM_PAGE_ID`, `INSTAGRAM_SMOKE_IMAGE_URL` — see [Smoke test](#smoke-test-step-1).
 
 ---
@@ -165,29 +160,29 @@ Expired tokens require re-authorization.
 
 ## 4. API Scopes & Permissions
 
-### Required for publish v1
+### Required (publish + management)
 
 | Scope | Purpose |
 |-------|---------|
 | `instagram_basic` | IG account metadata |
 | `instagram_content_publish` | Create containers and publish |
+| `instagram_manage_comments` | List/reply/hide/delete comments |
+| `instagram_manage_insights` | Media and account insights |
 | `pages_show_list` | List Facebook Pages for the user |
 | `pages_read_engagement` | Page access required for IG publish path |
-| `business_management` | **Required** when Page is Business Manager–managed; without it `/me/accounts` often returns `{ "data": [] }` (verified Step 1) |
+| `business_management` | **Required** when Page is Business Manager–managed; without it `/me/accounts` often returns `{ "data": [] }` |
 
-OAuth scope string (comma-separated for Facebook Login):
+OAuth scope string (comma-separated; see `INSTAGRAM_OAUTH_SCOPE_STRING`):
 
 ```text
-instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement,business_management
+instagram_basic,instagram_content_publish,instagram_manage_comments,instagram_manage_insights,pages_show_list,pages_read_engagement,business_management
 ```
 
-> Draft [`packages/adapters/src/meta/instagram-scopes.ts`](../../packages/adapters/src/meta/instagram-scopes.ts) is missing `business_management` — update in Step 4.
+**Reconnect required** for accounts connected before comments/insights scopes were added.
 
-### Deferred (management phase + App Review)
+### Still out of scope
 
-- `instagram_manage_comments`
-- `instagram_manage_insights`
-- `instagram_manage_messages`
+- `instagram_manage_messages` (DMs)
 
 For local dev, **Standard Access** plus app tester role is usually enough. SaaS serving many businesses needs **Advanced Access** and App Review.
 

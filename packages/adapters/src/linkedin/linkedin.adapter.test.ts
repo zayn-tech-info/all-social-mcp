@@ -120,6 +120,16 @@ describe("LinkedInAdapter", () => {
       expect(result.valid).toBe(false);
       expect(result.errors[0]).toContain(`limit of ${LINKEDIN_MAX_TEXT_LENGTH}`);
     });
+
+    it("rejects invalid visibility", async () => {
+      const result = await adapter.validatePost({
+        platforms: ["linkedin_personal"],
+        text: "Hello",
+        options: { visibility: "FRIENDS" }
+      });
+      expect(result.valid).toBe(false);
+      expect(result.errors.some((e) => e.includes("visibility"))).toBe(true);
+    });
   });
 
   describe("publishPost", () => {
@@ -154,10 +164,45 @@ describe("LinkedInAdapter", () => {
 
       const body = JSON.parse(init.body as string);
       expect(body.author).toBe("urn:li:person:member_sub_1");
+      expect(body.visibility["com.linkedin.ugc.MemberNetworkVisibility"]).toBe("PUBLIC");
       expect(body.specificContent["com.linkedin.ugc.ShareContent"].shareMediaCategory).toBe("NONE");
       expect(body.specificContent["com.linkedin.ugc.ShareContent"].shareCommentary.text).toBe(
         "Publish me!"
       );
+    });
+
+    it("applies CONNECTIONS visibility and article metadata", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "x-restli-id" ? "urn:li:share:article2" : null
+        },
+        text: async () => ""
+      });
+
+      const result = await adapter.publishPost(
+        {
+          platforms: ["linkedin_personal"],
+          text: "Caption",
+          link: "https://example.com/page",
+          options: {
+            visibility: "CONNECTIONS",
+            articleTitle: "Custom Title",
+            articleDescription: "Custom Description"
+          }
+        },
+        "mock_token",
+        "member_sub_1"
+      );
+
+      expect(result.ok).toBe(true);
+      const body = JSON.parse((fetchMock.mock.calls[0] as [string, RequestInit])[1].body as string);
+      expect(body.visibility["com.linkedin.ugc.MemberNetworkVisibility"]).toBe("CONNECTIONS");
+      const share = body.specificContent["com.linkedin.ugc.ShareContent"];
+      expect(share.media[0].title.text).toBe("Custom Title");
+      expect(share.media[0].description.text).toBe("Custom Description");
     });
 
     it("publishes link as ARTICLE with originalUrl", async () => {
@@ -361,8 +406,73 @@ describe("LinkedInAdapter", () => {
     });
   });
 
+  describe("engage", () => {
+    it("commentOnShare posts to socialActions comments", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "x-restli-id" ? "urn:li:comment:(ugc,1)" : null
+        },
+        text: async () => ""
+      });
+
+      const result = await adapter.commentOnShare("mock_token", {
+        shareUrn: "share123",
+        text: "Nice post",
+        actorPersonUrn: "member_1"
+      });
+
+      expect(result.ok).toBe(true);
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toContain("/socialActions/");
+      expect(url).toContain("/comments");
+      expect(url).toContain(encodeURIComponent("urn:li:ugcPost:share123"));
+      const body = JSON.parse(init.body as string);
+      expect(body.actor).toBe("urn:li:person:member_1");
+      expect(body.message.text).toBe("Nice post");
+    });
+
+    it("likeShare posts to socialActions likes", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 201,
+        headers: { get: () => null },
+        text: async () => ""
+      });
+
+      const result = await adapter.likeShare("mock_token", {
+        shareUrn: "urn:li:share:999",
+        actorPersonUrn: "urn:li:person:member_1"
+      });
+
+      expect(result.ok).toBe(true);
+      const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toContain("/likes");
+      expect(url).toContain(encodeURIComponent("urn:li:share:999"));
+    });
+
+    it("maps 403 social action failure to LINKEDIN_PRODUCT_RESTRICTED", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        text: async () => "Not enough permissions to access this product"
+      });
+
+      const result = await adapter.commentOnShare("mock_token", {
+        shareUrn: "urn:li:share:1",
+        text: "Hi",
+        actorPersonUrn: "member_1"
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBe("LINKEDIN_PRODUCT_RESTRICTED");
+    });
+  });
+
   describe("getCapabilities", () => {
-    it("reports available media capabilities", () => {
+    it("reports available media and engage capabilities", () => {
       const caps = adapter.getCapabilities();
       expect(caps.platform).toBe("linkedin_personal");
       expect(caps.status).toBe("available");
@@ -370,6 +480,8 @@ describe("LinkedInAdapter", () => {
       expect(caps.supportsLinks).toBe(true);
       expect(caps.supportsImages).toBe(true);
       expect(caps.supportsShortVideo).toBe(true);
+      expect(caps.supportsComments).toBe(true);
+      expect(caps.supportsReplies).toBe(true);
       expect(caps.requiresPublicMediaUrl).toBe(true);
       expect(caps.maxMediaItems).toBe(1);
       expect(caps.maxTextLength).toBe(LINKEDIN_MAX_TEXT_LENGTH);
