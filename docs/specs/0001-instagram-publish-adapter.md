@@ -206,11 +206,11 @@ Tracer Bullet ordering: prove connect and token resolution, then image publish t
 
 ## Follow-up
 
-- [ ] Slice two: single video and Reels publish (`media_type=VIDEO` / `REELS`) after image v1 is verified
-- [ ] Slice three: carousel up to ten items
+Superseded by [0004 — Instagram full Graph API expansion](./0004-instagram-full-graph.md) (Accepted 2026-07-15): VIDEO/REELS, carousel, Stories, comments/insights/limits, live `get_post_status`, and webhooks.
+
+Still open product items (not 0004):
+
 - [ ] Account picker when multiple Pages have linked IG accounts (product UI)
-- [ ] `get_post_status` live lookup via Graph optional field
-- [ ] `get_platform_limits` for Instagram (`content_publishing_limit`)
 
 ## Migration plan
 

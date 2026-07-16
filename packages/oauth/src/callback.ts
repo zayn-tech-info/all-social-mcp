@@ -15,6 +15,7 @@ export interface OAuthCallbackConsumer {
     platform: string;
     pkceVerifier: string | null;
     redirectUri: string;
+    userId: string;
   }>;
 }
 
@@ -50,6 +51,7 @@ export async function handleOAuthCallback(input: {
     sessionId: session.id,
     pkceVerifier: session.pkceVerifier,
     redirectUri: session.redirectUri,
+    userId: session.userId,
     code: input.query.code
   };
 }

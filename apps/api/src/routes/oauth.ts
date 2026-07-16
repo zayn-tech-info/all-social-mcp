@@ -90,14 +90,20 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         const encryptionKey = loadEncryptionKey();
         const accessTokenEncrypted = encryptSecret(longLived.access_token, encryptionKey);
         
-        // E. Ensure default user exists in SQLite DB
-        const defaultUserId = "user_local_default";
-        const [existingUser] = await database.db.select().from(users).where(eq(users.id, defaultUserId)).limit(1);
+        // E. Ensure session user exists
+        const ownerUserId = result.userId;
+        if (!ownerUserId) {
+          throw new OAuthError("OAUTH_SESSION_UNBOUND", "OAuth session is missing a userId.");
+        }
+        const [existingUser] = await database.db.select().from(users).where(eq(users.id, ownerUserId)).limit(1);
         if (!existingUser) {
           await database.db.insert(users).values({
-            id: defaultUserId,
-            displayName: "Local SocialMCP Developer"
+            id: ownerUserId,
+            displayName: ownerUserId === "user_local_default" ? "Local SocialMCP Developer" : null,
+            status: "active"
           });
+        } else if (existingUser.status === "disabled") {
+          throw new OAuthError("USER_DISABLED", "This user is disabled.");
         }
 
         // F. Upsert connected account record
@@ -108,7 +114,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           .insert(connectedAccounts)
           .values({
             id: accountId,
-            userId: defaultUserId,
+            userId: ownerUserId,
             platform,
             platformAccountId: threadsUserId,
             platformUsername,
@@ -186,13 +192,19 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           ? encryptSecret(token.refresh_token, encryptionKey)
           : null;
 
-        const defaultUserId = "user_local_default";
-        const [existingUser] = await database.db.select().from(users).where(eq(users.id, defaultUserId)).limit(1);
+        const ownerUserId = result.userId;
+        if (!ownerUserId) {
+          throw new OAuthError("OAUTH_SESSION_UNBOUND", "OAuth session is missing a userId.");
+        }
+        const [existingUser] = await database.db.select().from(users).where(eq(users.id, ownerUserId)).limit(1);
         if (!existingUser) {
           await database.db.insert(users).values({
-            id: defaultUserId,
-            displayName: "Local SocialMCP Developer"
+            id: ownerUserId,
+            displayName: ownerUserId === "user_local_default" ? "Local SocialMCP Developer" : null,
+            status: "active"
           });
+        } else if (existingUser.status === "disabled") {
+          throw new OAuthError("USER_DISABLED", "This user is disabled.");
         }
 
         const expiresAt = new Date(Date.now() + token.expires_in * 1000).toISOString();
@@ -214,7 +226,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           .insert(connectedAccounts)
           .values({
             id: accountId,
-            userId: defaultUserId,
+            userId: ownerUserId,
             platform,
             platformAccountId: userInfo.sub,
             platformUsername,
@@ -289,13 +301,19 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         const encryptionKey = loadEncryptionKey();
         const accessTokenEncrypted = encryptSecret(longLived.access_token, encryptionKey);
 
-        const defaultUserId = "user_local_default";
-        const [existingUser] = await database.db.select().from(users).where(eq(users.id, defaultUserId)).limit(1);
+        const ownerUserId = result.userId;
+        if (!ownerUserId) {
+          throw new OAuthError("OAUTH_SESSION_UNBOUND", "OAuth session is missing a userId.");
+        }
+        const [existingUser] = await database.db.select().from(users).where(eq(users.id, ownerUserId)).limit(1);
         if (!existingUser) {
           await database.db.insert(users).values({
-            id: defaultUserId,
-            displayName: "Local SocialMCP Developer"
+            id: ownerUserId,
+            displayName: ownerUserId === "user_local_default" ? "Local SocialMCP Developer" : null,
+            status: "active"
           });
+        } else if (existingUser.status === "disabled") {
+          throw new OAuthError("USER_DISABLED", "This user is disabled.");
         }
 
         const expiresIn = longLived.expires_in ?? 60 * 24 * 60 * 60;
@@ -318,7 +336,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           .insert(connectedAccounts)
           .values({
             id: accountId,
-            userId: defaultUserId,
+            userId: ownerUserId,
             platform,
             platformAccountId: selected.igUserId,
             platformUsername: selected.username,

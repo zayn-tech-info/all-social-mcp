@@ -3,16 +3,18 @@ import { readFileSync } from "node:fs";
 import { connectedAccounts, createDb, posts, postVariants, scheduledPosts } from "@socialmcp/database";
 import { encryptSecret } from "@socialmcp/crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ensureLocalDefaultUser, type ToolContext } from "../lib/context.js";
+import { ensureCurrentUser, ensureLocalDefaultUser, localDefaultUserId, type ToolContext } from "../lib/context.js";
 import { ToolSafetyError } from "../lib/safety.js";
 import {
   cancelScheduledPostTool,
   createDraftTool,
   deletePostTool,
+  getPlatformLimitsTool,
   getPostStatusTool,
   listConnectedAccountsTool,
   listPostsTool,
   publishNowTool,
+  reactToPostTool,
   replyToCommentTool,
   schedulePostTool,
   validatePostTool
@@ -28,6 +30,7 @@ beforeEach(() => {
   context = {
     database,
     callbackBaseUrl: "http://localhost:3333",
+    userId: localDefaultUserId,
     close: () => database.close()
   };
 });
@@ -55,7 +58,7 @@ describe("MCP tool service", () => {
     });
 
     expect(result.valid).toBe(false);
-    expect(result.errors.join(" ")).toMatch(/instagram.*image/i);
+    expect(result.errors.join(" ")).toMatch(/instagram.*media/i);
   });
 
   it("rejects validate_post for instagram with non HTTPS media", async () => {
@@ -510,10 +513,18 @@ describe("MCP tool service", () => {
     expect(rows[0]?.status).toBe("scheduled");
   });
 
-  it("get_post_status for Instagram returns local logs without live platform lookup", async () => {
+  it("get_post_status for Instagram live-looks up media when platformPostId exists", async () => {
+    process.env.META_CLIENT_ID = "test-meta-client";
+    process.env.META_CLIENT_SECRET = "test-meta-secret";
     const accountId = await seedConnectedAccount("instagram", {
+      withRealEncryptedToken: true,
       id: "acct_instagram_status",
-      platformAccountId: "ig_user_status"
+      platformAccountId: "ig_user_status",
+      metadataJson: {
+        facebookPageId: "page_status",
+        igUserId: "ig_user_status",
+        tokenIssuedAt: new Date().toISOString()
+      }
     });
     const userId = await ensureLocalDefaultUser(context);
     const postId = randomUUID();
@@ -556,11 +567,42 @@ describe("MCP tool service", () => {
       platformPostId: "ig_local_post_1"
     });
 
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/me/accounts") || url.includes("/me/assigned_pages")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [
+              {
+                id: "page_status",
+                access_token: "page-token",
+                instagram_business_account: { id: "ig_user_status", username: "dev" }
+              }
+            ]
+          })
+        } as Response;
+      }
+      if (url.includes("ig_local_post_1")) {
+        return {
+          ok: true,
+          json: async () => ({ id: "ig_local_post_1", media_type: "IMAGE" })
+        } as Response;
+      }
+      return { ok: false, status: 500, text: async () => "unexpected" } as Response;
+    });
+
     const result = await getPostStatusTool(context, { scheduledPostId });
 
     expect(result.publishLogs).toHaveLength(1);
     expect(result.publishLogs[0]?.platformPostId).toBe("ig_local_post_1");
-    expect(result.platformStatuses).toEqual([]);
+    expect(result.platformStatuses).toEqual([
+      expect.objectContaining({
+        platform: "instagram",
+        platformPostId: "ig_local_post_1",
+        status: "published"
+      })
+    ]);
   });
 
   it("schedule_post writes LinkedIn scheduled rows when confirmed", async () => {
@@ -685,6 +727,72 @@ describe("MCP tool service", () => {
     expect(result.data?.data).toHaveLength(1);
   });
 
+  it("list_posts and get_platform_limits route to Instagram", async () => {
+    process.env.META_CLIENT_ID = "test-meta-client";
+    process.env.META_CLIENT_SECRET = "test-meta-secret";
+    await seedConnectedAccount("instagram", {
+      withRealEncryptedToken: true,
+      id: "acct_ig_mgmt",
+      platformAccountId: "ig_user_mgmt",
+      metadataJson: {
+        facebookPageId: "page_mgmt",
+        igUserId: "ig_user_mgmt",
+        tokenIssuedAt: new Date().toISOString()
+      }
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/me/accounts") || url.includes("/me/assigned_pages")) {
+        return {
+          ok: true,
+          json: async () => ({
+            data: [
+              {
+                id: "page_mgmt",
+                access_token: "page-token",
+                instagram_business_account: { id: "ig_user_mgmt", username: "dev" }
+              }
+            ]
+          })
+        } as Response;
+      }
+      if (url.includes("content_publishing_limit")) {
+        return { ok: true, json: async () => ({ data: [{ quota_usage: 2 }] }) } as Response;
+      }
+      if (url.includes("/ig_user_mgmt/media")) {
+        return { ok: true, json: async () => ({ data: [{ id: "ig_media_1" }] }) } as Response;
+      }
+      return { ok: false, status: 500, text: async () => "unexpected" } as Response;
+    });
+
+    const posts = await listPostsTool(context, { platform: "instagram", limit: 5 });
+    const limits = await getPlatformLimitsTool(context, { platform: "instagram" });
+
+    expect(posts.ok).toBe(true);
+    expect(posts.platform).toBe("instagram");
+    expect(posts.data?.data).toHaveLength(1);
+    expect(limits.ok).toBe(true);
+    expect(limits.platform).toBe("instagram");
+  });
+
+  it("instagram reply_to_comment dry run does not call Meta", async () => {
+    await seedConnectedAccount("instagram", { withRealEncryptedToken: true });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+
+    const result = await replyToCommentTool(context, {
+      platform: "instagram",
+      platformPostId: "comment_1",
+      text: "Thanks",
+      dryRun: true
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.dryRun).toBe(true);
+    expect(result.platform).toBe("instagram");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("reply_to_comment with confirm writes publish_logs", async () => {
     await seedConnectedAccount("threads", { withRealEncryptedToken: true });
 
@@ -716,6 +824,231 @@ describe("MCP tool service", () => {
     expect(result).toMatchObject({ platformPostId: "reply_1" });
     expect(logs).toHaveLength(1);
     expect(logs[0]?.status).toBe("success");
+  });
+
+  it("linkedin reply_to_comment and react_to_post dry runs do not call LinkedIn", async () => {
+    await seedConnectedAccount("linkedin_personal", { withRealEncryptedToken: true });
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const comment = await replyToCommentTool(context, {
+      platform: "linkedin_personal",
+      platformPostId: "urn:li:share:1",
+      text: "Nice",
+      dryRun: true
+    });
+    const react = await reactToPostTool(context, {
+      platform: "linkedin_personal",
+      platformPostId: "urn:li:share:1",
+      dryRun: true
+    });
+
+    expect(comment.dryRun).toBe(true);
+    expect(react.dryRun).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("linkedin reply_to_comment with confirm writes publish_logs", async () => {
+    await seedConnectedAccount("linkedin_personal", {
+      withRealEncryptedToken: true,
+      platformAccountId: "member_1"
+    });
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 201,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === "x-restli-id" ? "urn:li:comment:1" : null)
+      },
+      text: async () => ""
+    } as Response);
+
+    const result = await replyToCommentTool(context, {
+      platform: "linkedin_personal",
+      platformPostId: "urn:li:share:99",
+      text: "Thanks",
+      confirm: true
+    });
+    const logs = await context.database.db.select().from(publishLogs);
+
+    expect(result.ok).toBe(true);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]?.platform).toBe("linkedin_personal");
+  });
+
+  // covers: AC-2, AC-5
+  it("list_connected_accounts isolates users", async () => {
+    await seedConnectedAccount("threads", { id: "acct_user_a", platformAccountId: "threads_a" });
+
+    const ctxB: ToolContext = {
+      database: context.database,
+      callbackBaseUrl: context.callbackBaseUrl,
+      userId: "user_b",
+      close: () => undefined
+    };
+    await ensureCurrentUser(ctxB);
+
+    await context.database.db.insert(connectedAccounts).values({
+      id: "acct_user_b",
+      userId: "user_b",
+      platform: "threads",
+      platformAccountId: "threads_b",
+      platformUsername: "other",
+      displayName: "Other",
+      scopes: null,
+      accessTokenEncrypted: "x",
+      refreshTokenEncrypted: null,
+      tokenType: null,
+      expiresAt: null,
+      status: "active",
+      metadataJson: "{}"
+    });
+
+    const forA = await listConnectedAccountsTool(context, { platform: "threads" });
+    const forB = await listConnectedAccountsTool(ctxB, { platform: "threads" });
+
+    expect(forA.accounts.map((a) => a.id)).toEqual(["acct_user_a"]);
+    expect(forB.accounts.map((a) => a.id)).toEqual(["acct_user_b"]);
+  });
+
+  // covers: AC-2
+  it("cancel_scheduled_post returns not found for another user schedule", async () => {
+    await ensureLocalDefaultUser(context);
+    const ctxB: ToolContext = {
+      database: context.database,
+      callbackBaseUrl: context.callbackBaseUrl,
+      userId: "user_b",
+      close: () => undefined
+    };
+    await ensureCurrentUser(ctxB);
+
+    await context.database.db.insert(connectedAccounts).values({
+      id: "acct_b_cancel",
+      userId: "user_b",
+      platform: "threads",
+      platformAccountId: "threads_b_cancel",
+      platformUsername: "other",
+      displayName: "Other",
+      scopes: null,
+      accessTokenEncrypted: "x",
+      refreshTokenEncrypted: null,
+      tokenType: null,
+      expiresAt: null,
+      status: "active",
+      metadataJson: "{}"
+    });
+    await context.database.db.insert(posts).values({
+      id: "post_b",
+      userId: "user_b",
+      baseContent: "{}",
+      status: "scheduled"
+    });
+    await context.database.db.insert(postVariants).values({
+      id: "variant_b",
+      postId: "post_b",
+      platform: "threads",
+      connectedAccountId: "acct_b_cancel",
+      contentText: "owned by B",
+      contentJson: "{}"
+    });
+    await context.database.db.insert(scheduledPosts).values({
+      id: "sched_b",
+      postVariantId: "variant_b",
+      userId: "user_b",
+      platform: "threads",
+      connectedAccountId: "acct_b_cancel",
+      publishAt: futureIso(),
+      status: "scheduled",
+      attemptCount: 0,
+      idempotencyKey: "sched-b-key"
+    });
+
+    await expect(
+      cancelScheduledPostTool(context, { scheduledPostId: "sched_b", confirm: true })
+    ).rejects.toMatchObject({ code: "SCHEDULED_POST_NOT_FOUND" });
+  });
+
+  // covers: AC-2, AC-5
+  it("get_post_status hides another user's post, schedule, and publish logs", async () => {
+    await ensureLocalDefaultUser(context);
+    const ctxB: ToolContext = {
+      database: context.database,
+      callbackBaseUrl: context.callbackBaseUrl,
+      userId: "user_b",
+      close: () => undefined
+    };
+    await ensureCurrentUser(ctxB);
+
+    await context.database.db.insert(connectedAccounts).values({
+      id: "acct_b_status",
+      userId: "user_b",
+      platform: "threads",
+      platformAccountId: "threads_b_status",
+      platformUsername: "other",
+      displayName: "Other",
+      scopes: null,
+      accessTokenEncrypted: "x",
+      refreshTokenEncrypted: null,
+      tokenType: null,
+      expiresAt: null,
+      status: "active",
+      metadataJson: "{}"
+    });
+    await context.database.db.insert(posts).values({
+      id: "post_b_status",
+      userId: "user_b",
+      title: "secret title",
+      baseContent: "{}",
+      status: "published"
+    });
+    await context.database.db.insert(postVariants).values({
+      id: "variant_b_status",
+      postId: "post_b_status",
+      platform: "threads",
+      connectedAccountId: "acct_b_status",
+      contentText: "owned by B",
+      contentJson: "{}"
+    });
+    await context.database.db.insert(scheduledPosts).values({
+      id: "sched_b_status",
+      postVariantId: "variant_b_status",
+      userId: "user_b",
+      platform: "threads",
+      connectedAccountId: "acct_b_status",
+      publishAt: futureIso(),
+      status: "published",
+      attemptCount: 1,
+      idempotencyKey: "sched-b-status-key"
+    });
+    await context.database.db.insert(publishLogs).values({
+      id: "log_b_status",
+      userId: "user_b",
+      platform: "threads",
+      connectedAccountId: "acct_b_status",
+      postVariantId: "variant_b_status",
+      scheduledPostId: "sched_b_status",
+      status: "success",
+      platformPostId: "threads_post_b_secret"
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const byPost = await getPostStatusTool(context, { postId: "post_b_status" });
+    const bySchedule = await getPostStatusTool(context, { scheduledPostId: "sched_b_status" });
+
+    expect(byPost).toMatchObject({
+      ok: true,
+      post: null,
+      scheduled: [],
+      publishLogs: [],
+      platformStatuses: []
+    });
+    expect(bySchedule).toMatchObject({
+      ok: true,
+      post: null,
+      scheduled: [],
+      publishLogs: [],
+      platformStatuses: []
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -758,16 +1091,56 @@ async function seedConnectedAccount(
   return accountId;
 }
 
-function applyMigrations(sqlite: { exec: (sql: string) => void }): void {
-  for (const migration of [
-    "../../../../packages/database/drizzle/0000_opposite_doctor_doom.sql",
-    "../../../../packages/database/drizzle/0001_past_meggan.sql",
-    "../../../../packages/database/drizzle/0002_scheduled_original_publish.sql"
-  ]) {
+const migrationFiles = [
+  "../../../../packages/database/drizzle/0000_opposite_doctor_doom.sql",
+  "../../../../packages/database/drizzle/0001_past_meggan.sql",
+  "../../../../packages/database/drizzle/0002_scheduled_original_publish.sql",
+  "../../../../packages/database/drizzle/0003_crazy_caretaker.sql",
+  "../../../../packages/database/drizzle/0004_multi_tenant_identity.sql"
+] as const;
+
+function applyMigrationFiles(sqlite: { exec: (sql: string) => void }, files: readonly string[]): void {
+  for (const migration of files) {
     const sql = readFileSync(new URL(migration, import.meta.url), "utf8");
     sqlite.exec(sql);
   }
 }
+
+function applyMigrations(sqlite: { exec: (sql: string) => void }): void {
+  applyMigrationFiles(sqlite, migrationFiles);
+}
+
+describe("migration 0004 multi tenant identity", () => {
+  it("adds users.status and backfills oauth_sessions.user_id for existing rows", () => {
+    const database = createDb(":memory:");
+    try {
+      applyMigrationFiles(database.sqlite, migrationFiles.slice(0, 4));
+      database.sqlite
+        .prepare(
+          `INSERT INTO oauth_sessions (
+            id, provider, platform, state_hash, redirect_uri, status, expires_at
+          ) VALUES (?, 'mock', 'threads', ?, 'http://localhost:3333/oauth/mock/callback', 'pending', ?)`
+        )
+        .run("oauth_pre_existing", "state_hash_pre", new Date(Date.now() + 60_000).toISOString());
+
+      applyMigrationFiles(database.sqlite, migrationFiles.slice(4));
+
+      const userCols = database.sqlite.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+      const oauthCols = database.sqlite
+        .prepare("PRAGMA table_info(oauth_sessions)")
+        .all() as Array<{ name: string }>;
+      const [row] = database.sqlite
+        .prepare("SELECT user_id FROM oauth_sessions WHERE id = ?")
+        .all("oauth_pre_existing") as Array<{ user_id: string }>;
+
+      expect(userCols.map((c) => c.name)).toContain("status");
+      expect(oauthCols.map((c) => c.name)).toContain("user_id");
+      expect(row?.user_id).toBe("user_local_default");
+    } finally {
+      database.close();
+    }
+  });
+});
 
 function futureIso(): string {
   return new Date(Date.now() + 60 * 60 * 1000).toISOString();

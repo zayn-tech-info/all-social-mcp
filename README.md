@@ -54,9 +54,9 @@ SocialMCP must use official platform APIs only.
 
 ## Planned Platform Order
 
-The first connector target is **Threads**. The second connector target is **LinkedIn Personal**.
+Available today: **Threads**, **LinkedIn Personal**, and **Instagram** (image + caption).
 
-Later planned platforms include Instagram, Facebook Pages, Discord, TikTok, X, and Reddit. Each connector must verify current official docs before implementation.
+Later planned platforms include Facebook Pages, Discord, TikTok, X, and Reddit. Each connector must verify current official docs before implementation.
 
 ## Current Status
 
@@ -64,7 +64,7 @@ Runtime code is implemented for local BYOA use. The monorepo includes:
 
 - **MCP server** (`apps/mcp-server`) with stdio transport and 19 high level tools
 - **API server** (`apps/api`) for health checks and OAuth callbacks on port 3333
-- **CLI** (`apps/cli`) with `doctor` and `connect` for Threads and LinkedIn Personal
+- CLI with `doctor` and `connect` for Threads, LinkedIn Personal, and Instagram
 - **Worker** (`apps/worker`) that polls scheduled posts and publishes due jobs with retry backoff
 - **Shared packages** for adapters, database (SQLite + Drizzle), OAuth, and crypto
 

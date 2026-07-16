@@ -11,9 +11,23 @@ import {
   registerLinkedInUpload,
   uploadLinkedInBinary
 } from "./linkedin-media.js";
+import {
+  normalizeLinkedInShareUrn,
+  parseLinkedInPublishExtras,
+  validateLinkedInPublishExtras
+} from "./linkedin-publish-options.js";
 
 export const LINKEDIN_MAX_TEXT_LENGTH = 3000;
 export const LINKEDIN_MAX_MEDIA_ITEMS = 1;
+
+export interface LinkedInEngageResult {
+  ok: boolean;
+  platformPostId?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  requestPayloadRedacted?: string;
+  responsePayloadRedacted?: string;
+}
 
 export function personUrnFromAccountId(platformAccountId: string): string {
   const id = platformAccountId.trim();
@@ -25,8 +39,21 @@ export function personUrnFromAccountId(platformAccountId: string): string {
 
 function mapHttpError(status: number, errorText: string, action: string): Error {
   const err = new Error(`LinkedIn ${action} failed: ${status} - ${errorText}`);
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     (err as Error & { code?: string }).code = "AUTH_ERROR";
+  } else if (status === 403) {
+    const lower = errorText.toLowerCase();
+    if (
+      lower.includes("partner") ||
+      lower.includes("product") ||
+      lower.includes("permission") ||
+      lower.includes("not enough permissions") ||
+      lower.includes("access")
+    ) {
+      (err as Error & { code?: string }).code = "LINKEDIN_PRODUCT_RESTRICTED";
+    } else {
+      (err as Error & { code?: string }).code = "AUTH_ERROR";
+    }
   } else if (status === 429) {
     (err as Error & { code?: string }).code = "RATE_LIMITED";
   } else {
@@ -37,6 +64,10 @@ function mapHttpError(status: number, errorText: string, action: string): Error 
 
 function collectMediaUrls(input: SocialPostInput): string[] {
   return (input.options?.mediaUrls as string[] | undefined) ?? [];
+}
+
+function restliEncodeUrn(urn: string): string {
+  return encodeURIComponent(urn);
 }
 
 export class LinkedInAdapter implements PlatformAdapter {
@@ -54,17 +85,19 @@ export class LinkedInAdapter implements PlatformAdapter {
       supportsLongVideo: true,
       supportsSchedulingNatively: false,
       supportsAnalytics: false,
-      supportsComments: false,
-      supportsReplies: false,
+      supportsComments: true,
+      supportsReplies: true,
       supportsDelete: false,
       requiresPublicMediaUrl: true,
       maxTextLength: LINKEDIN_MAX_TEXT_LENGTH,
       maxMediaItems: LINKEDIN_MAX_MEDIA_ITEMS,
       notes: [
-        "Available: text, article/URL, and single image/video shares via Share on LinkedIn (ugcPosts).",
-        "Media: public HTTPS URL → registerUpload → binary PUT → ugcPosts (IMAGE/VIDEO) with caption text.",
-        "One media item per post; link + media not combined.",
-        "No list/read/management (r_member_social restricted).",
+        "Self-serve Share on LinkedIn + OpenID Connect only (not Community Management).",
+        "Publish: text, ARTICLE/URL, single image/video via ugcPosts.",
+        "Engage: comment and like via socialActions (w_member_social).",
+        "Options: visibility PUBLIC|CONNECTIONS, articleTitle/articleDescription, mediaTitle/mediaDescription.",
+        "No list/read/live status/delete/insights (r_member_social restricted).",
+        "Company Pages out of scope.",
         "Share on LinkedIn rate limit: 150 member requests / day.",
         "Scheduling via SocialMCP worker (not LinkedIn native)."
       ]
@@ -79,6 +112,7 @@ export class LinkedInAdapter implements PlatformAdapter {
     const mediaUrls = collectMediaUrls(input);
     const mediaAssetCount = input.mediaAssetIds?.length ?? 0;
     const mediaCount = Math.max(mediaUrls.length, mediaAssetCount);
+    errors.push(...validateLinkedInPublishExtras(input.options));
 
     if (!text && !link && mediaCount === 0) {
       errors.push("LinkedIn posts require at least text, a link, or one media URL.");
@@ -159,6 +193,7 @@ export class LinkedInAdapter implements PlatformAdapter {
     const text = input.text?.trim() ?? "";
     const link = input.link?.trim() ?? "";
     const mediaUrls = collectMediaUrls(input);
+    const extras = parseLinkedInPublishExtras(input.options);
     const author = personUrnFromAccountId(platformAccountId);
     const hasLink = Boolean(link);
     const hasMedia = mediaUrls.length > 0;
@@ -189,12 +224,14 @@ export class LinkedInAdapter implements PlatformAdapter {
 
         mediaCategory = linkedInShareCategoryForKind(fetched.kind);
         shareContent.shareMediaCategory = mediaCategory;
+        const mediaTitle = extras.mediaTitle ?? text.slice(0, 200);
+        const mediaDescription = extras.mediaDescription ?? text.slice(0, 200);
         shareContent.media = [
           {
             status: "READY",
-            description: { text: text.slice(0, 200) },
+            description: { text: mediaDescription.slice(0, 200) },
             media: asset,
-            title: { text: text.slice(0, 200) }
+            title: { text: mediaTitle.slice(0, 200) }
           }
         ];
       } else if (hasLink) {
@@ -202,8 +239,13 @@ export class LinkedInAdapter implements PlatformAdapter {
           status: "READY",
           originalUrl: link
         };
-        if (text) {
-          mediaItem.title = { text: text.slice(0, 200) };
+        const title = extras.articleTitle ?? (text ? text.slice(0, 200) : undefined);
+        const description = extras.articleDescription;
+        if (title) {
+          mediaItem.title = { text: title.slice(0, 200) };
+        }
+        if (description) {
+          mediaItem.description = { text: description.slice(0, 200) };
         }
         shareContent.media = [mediaItem];
       }
@@ -215,7 +257,7 @@ export class LinkedInAdapter implements PlatformAdapter {
           "com.linkedin.ugc.ShareContent": shareContent
         },
         visibility: {
-          "com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC"
+          "com.linkedin.ugc.MemberNetworkVisibility": extras.visibility
         }
       };
 
@@ -243,7 +285,8 @@ export class LinkedInAdapter implements PlatformAdapter {
         media_category: mediaCategory,
         text_length: text.length,
         has_link: hasLink,
-        has_media: hasMedia
+        has_media: hasMedia,
+        visibility: extras.visibility
       });
 
       if (!platformPostId) {
@@ -270,6 +313,126 @@ export class LinkedInAdapter implements PlatformAdapter {
         ok: false,
         errorCode: err.code ?? "PUBLISHING_FAILED",
         errorMessage: err.message ?? "An unknown error occurred during LinkedIn publishing."
+      };
+    }
+  }
+
+  async commentOnShare(
+    token: string,
+    input: { shareUrn: string; text: string; actorPersonUrn: string }
+  ): Promise<LinkedInEngageResult> {
+    const text = input.text.trim();
+    if (!text) {
+      return {
+        ok: false,
+        errorCode: "VALIDATION_FAILED",
+        errorMessage: "LinkedIn comment requires non-empty text."
+      };
+    }
+    if (text.length > LINKEDIN_MAX_TEXT_LENGTH) {
+      return {
+        ok: false,
+        errorCode: "VALIDATION_FAILED",
+        errorMessage: `Comment exceeds LinkedIn limit of ${LINKEDIN_MAX_TEXT_LENGTH} characters.`
+      };
+    }
+
+    const shareUrn = normalizeLinkedInShareUrn(input.shareUrn);
+    const actor = personUrnFromAccountId(input.actorPersonUrn);
+    const requestPayloadRedacted = JSON.stringify({
+      share_urn: shareUrn,
+      text_length: text.length
+    });
+
+    try {
+      const url = `https://api.linkedin.com/v2/socialActions/${restliEncodeUrn(shareUrn)}/comments`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "X-Restli-Protocol-Version": "2.0.0"
+        },
+        body: JSON.stringify({
+          actor,
+          object: shareUrn,
+          message: { text }
+        })
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "comment");
+      }
+
+      const commentId =
+        response.headers.get("x-restli-id") ?? response.headers.get("X-RestLi-Id") ?? undefined;
+
+      return {
+        ok: true,
+        platformPostId: commentId,
+        requestPayloadRedacted,
+        responsePayloadRedacted: JSON.stringify({ status: "success", comment_id: commentId ?? null })
+      };
+    } catch (error: unknown) {
+      const err = error as { code?: string; message?: string };
+      return {
+        ok: false,
+        errorCode: err.code ?? "LINKEDIN_COMMENT_FAILED",
+        errorMessage:
+          err.message ??
+          "LinkedIn comment failed. Comment/like may require product access beyond Share on LinkedIn publish.",
+        requestPayloadRedacted
+      };
+    }
+  }
+
+  async likeShare(
+    token: string,
+    input: { shareUrn: string; actorPersonUrn: string }
+  ): Promise<LinkedInEngageResult> {
+    const shareUrn = normalizeLinkedInShareUrn(input.shareUrn);
+    const actor = personUrnFromAccountId(input.actorPersonUrn);
+    const requestPayloadRedacted = JSON.stringify({ share_urn: shareUrn, reaction: "like" });
+
+    try {
+      const url = `https://api.linkedin.com/v2/socialActions/${restliEncodeUrn(shareUrn)}/likes`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "X-Restli-Protocol-Version": "2.0.0"
+        },
+        body: JSON.stringify({
+          actor,
+          object: shareUrn
+        })
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw mapHttpError(response.status, errorText, "like");
+      }
+
+      const likeId =
+        response.headers.get("x-restli-id") ?? response.headers.get("X-RestLi-Id") ?? undefined;
+
+      return {
+        ok: true,
+        platformPostId: likeId ?? shareUrn,
+        requestPayloadRedacted,
+        responsePayloadRedacted: JSON.stringify({ status: "success", like_id: likeId ?? null })
+      };
+    } catch (error: unknown) {
+      const err = error as { code?: string; message?: string };
+      return {
+        ok: false,
+        errorCode: err.code ?? "LINKEDIN_LIKE_FAILED",
+        errorMessage:
+          err.message ??
+          "LinkedIn like failed. Comment/like may require product access beyond Share on LinkedIn publish.",
+        requestPayloadRedacted
       };
     }
   }

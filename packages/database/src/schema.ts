@@ -10,6 +10,7 @@ export const users = sqliteTable("users", {
   id: text("id").primaryKey(),
   email: text("email"),
   displayName: text("display_name"),
+  status: text("status").notNull().default("active"),
   ...timestamps
 });
 
@@ -44,6 +45,9 @@ export const oauthSessions = sqliteTable(
   "oauth_sessions",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
     provider: text("provider").notNull(),
     platform: text("platform").notNull(),
     stateHash: text("state_hash").notNull(),
@@ -57,7 +61,8 @@ export const oauthSessions = sqliteTable(
   (table) => [
     uniqueIndex("oauth_sessions_state_hash_unique").on(table.stateHash),
     index("oauth_sessions_provider_status_idx").on(table.provider, table.status),
-    index("oauth_sessions_expires_at_idx").on(table.expiresAt)
+    index("oauth_sessions_expires_at_idx").on(table.expiresAt),
+    index("oauth_sessions_user_idx").on(table.userId)
   ]
 );
 
@@ -205,13 +210,49 @@ export const analyticsSnapshots = sqliteTable(
   ]
 );
 
+export const platformWebhookEvents = sqliteTable(
+  "platform_webhook_events",
+  {
+    id: text("id").primaryKey(),
+    platform: text("platform").notNull(),
+    connectedAccountId: text("connected_account_id").references(() => connectedAccounts.id, {
+      onDelete: "set null"
+    }),
+    platformAccountId: text("platform_account_id"),
+    field: text("field"),
+    payloadRedacted: text("payload_redacted").notNull(),
+    receivedAt: text("received_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+    processedAt: text("processed_at")
+  },
+  (table) => [
+    index("platform_webhook_events_platform_idx").on(table.platform),
+    index("platform_webhook_events_processed_idx").on(table.processedAt),
+    index("platform_webhook_events_account_idx").on(table.connectedAccountId)
+  ]
+);
+
 export const usersRelations = relations(users, ({ many }) => ({
   connectedAccounts: many(connectedAccounts),
+  oauthSessions: many(oauthSessions),
   posts: many(posts),
   scheduledPosts: many(scheduledPosts),
   publishLogs: many(publishLogs),
   mediaAssets: many(mediaAssets),
   analyticsSnapshots: many(analyticsSnapshots)
+}));
+
+export const oauthSessionsRelations = relations(oauthSessions, ({ one }) => ({
+  user: one(users, {
+    fields: [oauthSessions.userId],
+    references: [users.id]
+  })
+}));
+
+export const platformWebhookEventsRelations = relations(platformWebhookEvents, ({ one }) => ({
+  connectedAccount: one(connectedAccounts, {
+    fields: [platformWebhookEvents.connectedAccountId],
+    references: [connectedAccounts.id]
+  })
 }));
 
 export const connectedAccountsRelations = relations(connectedAccounts, ({ one, many }) => ({
@@ -221,7 +262,8 @@ export const connectedAccountsRelations = relations(connectedAccounts, ({ one, m
   }),
   postVariants: many(postVariants),
   scheduledPosts: many(scheduledPosts),
-  publishLogs: many(publishLogs)
+  publishLogs: many(publishLogs),
+  webhookEvents: many(platformWebhookEvents)
 }));
 
 export const postsRelations = relations(posts, ({ one, many }) => ({
@@ -304,12 +346,15 @@ export const schema = {
   publishLogs,
   mediaAssets,
   analyticsSnapshots,
+  platformWebhookEvents,
   usersRelations,
+  oauthSessionsRelations,
   connectedAccountsRelations,
   postsRelations,
   postVariantsRelations,
   scheduledPostsRelations,
   publishLogsRelations,
   mediaAssetsRelations,
-  analyticsSnapshotsRelations
+  analyticsSnapshotsRelations,
+  platformWebhookEventsRelations
 };

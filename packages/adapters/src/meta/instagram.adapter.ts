@@ -6,12 +6,29 @@ import type {
   PostStatusResult
 } from "../base/platform-adapter.interface.js";
 import { FACEBOOK_GRAPH_API_VERSION } from "./instagram-graph-version.js";
+import {
+  INSTAGRAM_MAX_CAPTION_LENGTH,
+  INSTAGRAM_MAX_CAROUSEL_ITEMS,
+  collectInstagramMediaUrls,
+  resolveInstagramMediaType,
+  resolveInstagramProduct,
+  validateInstagramHttpsUrls
+} from "./instagram-publish-options.js";
 
-export const INSTAGRAM_MAX_CAPTION_LENGTH = 2200;
+export { INSTAGRAM_MAX_CAPTION_LENGTH, INSTAGRAM_MAX_CAROUSEL_ITEMS };
 
 export interface InstagramAdapterOptions {
   pollingIntervalMs?: number;
   pollingMaxRetries?: number;
+}
+
+export interface InstagramManagementResult<T = unknown> {
+  ok: boolean;
+  data?: T;
+  errorCode?: string;
+  errorMessage?: string;
+  requestPayloadRedacted?: string;
+  responsePayloadRedacted?: string;
 }
 
 export function composeInstagramCaption(input: Pick<SocialPostInput, "text" | "link">): string {
@@ -23,10 +40,6 @@ export function composeInstagramCaption(input: Pick<SocialPostInput, "text" | "l
     parts.push(input.link.trim());
   }
   return parts.join("\n\n");
-}
-
-function collectMediaUrls(input: SocialPostInput): string[] {
-  return (input.options?.mediaUrls as string[] | undefined) ?? [];
 }
 
 function mapHttpError(status: number, errorText: string, action: string): Error {
@@ -47,6 +60,10 @@ function mapHttpError(status: number, errorText: string, action: string): Error 
   return err;
 }
 
+function graphUrl(path: string): string {
+  return `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/${path}`;
+}
+
 export class InstagramAdapter implements PlatformAdapter {
   readonly platform: Platform = "instagram";
   private readonly pollingIntervalMs: number;
@@ -64,24 +81,26 @@ export class InstagramAdapter implements PlatformAdapter {
       supportsText: false,
       supportsLinks: true,
       supportsImages: true,
-      supportsCarousel: false,
-      supportsShortVideo: false,
-      supportsLongVideo: false,
+      supportsCarousel: true,
+      supportsShortVideo: true,
+      supportsLongVideo: true,
       supportsSchedulingNatively: false,
-      supportsAnalytics: false,
-      supportsComments: false,
-      supportsReplies: false,
-      supportsDelete: false,
+      supportsAnalytics: true,
+      supportsComments: true,
+      supportsReplies: true,
+      supportsDelete: true,
       requiresPublicMediaUrl: true,
       maxTextLength: INSTAGRAM_MAX_CAPTION_LENGTH,
-      maxMediaItems: 1,
+      maxMediaItems: INSTAGRAM_MAX_CAROUSEL_ITEMS,
       notes: [
         "Requires an Instagram Business or Creator account linked to a Facebook Page.",
-        "OAuth uses Facebook Login with instagram_content_publish and business_management.",
-        "v1 publishes a single JPEG image with caption; video and carousel are deferred.",
-        "Links are included in the caption only.",
-        "Scheduling is handled by the local SocialMCP worker.",
-        "Content publishing rate limit: 100 API-published posts per 24-hour moving window."
+        "OAuth: Facebook Login (META_*) with content publish, manage comments, manage insights, pages, business_management.",
+        "Publish: IMAGE, VIDEO, REELS, CAROUSEL (≤10), STORIES (options.instagramProduct=STORIES).",
+        "Management: list/get media, comments, reply/hide/delete comment, insights, content_publishing_limit.",
+        "Links are included in the caption only (no separate link field).",
+        "Scheduling via SocialMCP worker. Webhooks: POST /webhooks/instagram.",
+        "Not in scope: DMs, shopping, Facebook Pages publisher.",
+        "Rate limit: 100 API-published posts per 24-hour moving window."
       ]
     };
   }
@@ -90,16 +109,23 @@ export class InstagramAdapter implements PlatformAdapter {
     const errors: string[] = [];
     const warnings: string[] = [];
     const caption = composeInstagramCaption(input);
-    const mediaUrls = collectMediaUrls(input);
+    const mediaUrls = collectInstagramMediaUrls(input.options);
     const mediaAssetCount = input.mediaAssetIds?.length ?? 0;
     const mediaCount = Math.max(mediaUrls.length, mediaAssetCount);
+    const product = resolveInstagramProduct(input.options);
 
     if (mediaCount === 0) {
-      errors.push("Instagram posts require at least one image URL.");
+      errors.push("Instagram posts require at least one media URL.");
     }
 
-    if (mediaUrls.length > 1 || mediaAssetCount > 1 || mediaCount > 1) {
-      errors.push("Instagram v1 supports only one image per post.");
+    if (product === "STORIES" && mediaCount > 1) {
+      errors.push("Instagram Stories support only one media item per publish.");
+    }
+
+    if (product === "FEED" && mediaCount > INSTAGRAM_MAX_CAROUSEL_ITEMS) {
+      errors.push(
+        `Instagram carousels cannot exceed ${INSTAGRAM_MAX_CAROUSEL_ITEMS} media items (got ${mediaCount}).`
+      );
     }
 
     if (caption.length > INSTAGRAM_MAX_CAPTION_LENGTH) {
@@ -108,23 +134,25 @@ export class InstagramAdapter implements PlatformAdapter {
       );
     }
 
-    for (const url of mediaUrls) {
-      try {
-        const parsed = new URL(url);
-        if (parsed.protocol !== "https:") {
-          errors.push(`Instagram media URLs must use secure HTTPS: "${url}"`);
-        }
-      } catch {
-        errors.push(`Invalid Instagram media URL format: "${url}"`);
-      }
-    }
+    errors.push(...validateInstagramHttpsUrls(mediaUrls));
 
     if (input.link && caption.includes(input.link)) {
       warnings.push("Link will be included in the Instagram caption.");
     }
 
-    if (mediaCount > 0 && !caption) {
+    if (mediaCount > 0 && !caption && product === "FEED") {
       warnings.push("Instagram allows empty captions, but a caption is recommended for engagement.");
+    }
+
+    const mediaType = resolveInstagramMediaType({
+      contentType: input.contentType,
+      options: input.options,
+      mediaUrl: mediaUrls[0]
+    });
+    if (mediaType === "REELS") {
+      warnings.push(
+        "Reels appear on the Reels tab when Meta’s aspect/duration rules are met (typically 9:16, ~5–90s)."
+      );
     }
 
     return {
@@ -151,20 +179,73 @@ export class InstagramAdapter implements PlatformAdapter {
 
     try {
       const igUserId = platformAccountId;
-      const mediaUrls = collectMediaUrls(input);
-      const imageUrl = mediaUrls[0];
-      if (!imageUrl) {
-        return {
-          ok: false,
-          errorCode: "VALIDATION_FAILED",
-          errorMessage: "Instagram publish requires one image URL."
-        };
-      }
+      const mediaUrls = collectInstagramMediaUrls(input.options);
+      const product = resolveInstagramProduct(input.options);
 
-      const containerId = await this.createMediaContainer(igUserId, token, {
-        image_url: imageUrl,
-        caption
-      });
+      let containerId = "";
+      let mediaKind = "IMAGE";
+
+      if (product === "STORIES") {
+        const mediaUrl = mediaUrls[0]!;
+        const mediaType = resolveInstagramMediaType({
+          contentType: input.contentType,
+          options: input.options,
+          mediaUrl
+        });
+        mediaKind = "STORIES";
+        const params: Record<string, string> = {
+          media_type: "STORIES"
+        };
+        if (mediaType === "IMAGE") {
+          params.image_url = mediaUrl;
+        } else {
+          params.video_url = mediaUrl;
+        }
+        containerId = await this.createMediaContainer(igUserId, token, params);
+      } else if (mediaUrls.length === 1) {
+        const mediaUrl = mediaUrls[0]!;
+        const mediaType = resolveInstagramMediaType({
+          contentType: input.contentType,
+          options: input.options,
+          mediaUrl
+        });
+        mediaKind = mediaType;
+        const params: Record<string, string> = { caption };
+        if (mediaType === "IMAGE") {
+          params.image_url = mediaUrl;
+        } else {
+          params.media_type = mediaType;
+          params.video_url = mediaUrl;
+        }
+        containerId = await this.createMediaContainer(igUserId, token, params);
+      } else {
+        mediaKind = "CAROUSEL";
+        const children: string[] = [];
+        for (const url of mediaUrls) {
+          const mediaType = resolveInstagramMediaType({
+            options: input.options,
+            mediaUrl: url
+          });
+          const childParams: Record<string, string> = {
+            is_carousel_item: "true"
+          };
+          if (mediaType === "IMAGE") {
+            childParams.image_url = url;
+          } else {
+            childParams.media_type = mediaType === "REELS" ? "VIDEO" : mediaType;
+            childParams.video_url = url;
+          }
+          const childId = await this.createMediaContainer(igUserId, token, childParams);
+          await this.pollContainerStatus(childId, token);
+          children.push(childId);
+        }
+
+        containerId = await this.createMediaContainer(igUserId, token, {
+          media_type: "CAROUSEL",
+          children: children.join(","),
+          caption
+        });
+      }
 
       await this.pollContainerStatus(containerId, token);
       const platformPostId = await this.publishContainer(igUserId, token, containerId);
@@ -173,8 +254,10 @@ export class InstagramAdapter implements PlatformAdapter {
         ok: true,
         platformPostId,
         requestPayloadRedacted: JSON.stringify({
-          media_count: 1,
+          media_kind: mediaKind,
+          media_count: mediaUrls.length,
           caption_length: caption.length,
+          product,
           has_link: Boolean(input.link)
         }),
         responsePayloadRedacted: JSON.stringify({
@@ -192,11 +275,328 @@ export class InstagramAdapter implements PlatformAdapter {
     }
   }
 
-  async getPostStatus(_platformPostId: string, _token: string): Promise<PostStatusResult> {
-    // Pre wired for a future live lookup slice; MCP get_post_status uses local logs only in v1.
+  async getPostStatus(platformPostId: string, token: string): Promise<PostStatusResult> {
+    try {
+      const params = new URLSearchParams({
+        fields: "id,media_type,timestamp,permalink",
+        access_token: token
+      });
+      const response = await fetch(graphUrl(`${encodeURIComponent(platformPostId)}?${params}`), {
+        method: "GET"
+      });
+      if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          return { status: "reconnect_required", lastError: "Instagram authentication failed." };
+        }
+        return { status: "failed", lastError: `Failed to fetch Instagram media: ${response.status}` };
+      }
+      return { status: "published", platformPostId };
+    } catch (error: unknown) {
+      return {
+        status: "failed",
+        lastError: error instanceof Error ? error.message : "Unknown Instagram status error"
+      };
+    }
+  }
+
+  async listMedia(
+    igUserId: string,
+    token: string,
+    options?: { limit?: number }
+  ): Promise<InstagramManagementResult<{ data: unknown[]; paging?: unknown }>> {
+    try {
+      const params = new URLSearchParams({
+        fields: "id,caption,media_type,media_url,permalink,timestamp,username",
+        access_token: token
+      });
+      if (options?.limit != null) {
+        params.set("limit", String(options.limit));
+      }
+      const response = await fetch(graphUrl(`${encodeURIComponent(igUserId)}/media?${params}`), {
+        method: "GET"
+      });
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "list media");
+      }
+      const body = (await response.json()) as { data?: unknown[]; paging?: unknown };
+      return {
+        ok: true,
+        data: { data: body.data ?? [], paging: body.paging },
+        responsePayloadRedacted: JSON.stringify({ count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async getMedia(
+    mediaId: string,
+    token: string
+  ): Promise<InstagramManagementResult<Record<string, unknown>>> {
+    try {
+      const params = new URLSearchParams({
+        fields: "id,caption,media_type,media_url,permalink,timestamp,username,like_count,comments_count",
+        access_token: token
+      });
+      const response = await fetch(graphUrl(`${encodeURIComponent(mediaId)}?${params}`), {
+        method: "GET"
+      });
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "get media");
+      }
+      const body = (await response.json()) as Record<string, unknown>;
+      return {
+        ok: true,
+        data: body,
+        responsePayloadRedacted: JSON.stringify({ id: body.id ?? mediaId })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async listComments(
+    mediaId: string,
+    token: string
+  ): Promise<InstagramManagementResult<{ data: unknown[]; paging?: unknown }>> {
+    try {
+      const params = new URLSearchParams({
+        fields: "id,text,timestamp,username,like_count,replies",
+        access_token: token
+      });
+      const response = await fetch(
+        graphUrl(`${encodeURIComponent(mediaId)}/comments?${params}`),
+        { method: "GET" }
+      );
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "list comments");
+      }
+      const body = (await response.json()) as { data?: unknown[]; paging?: unknown };
+      return {
+        ok: true,
+        data: { data: body.data ?? [], paging: body.paging },
+        responsePayloadRedacted: JSON.stringify({ count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async replyToComment(
+    mediaOrCommentId: string,
+    text: string,
+    token: string
+  ): Promise<InstagramManagementResult<{ id?: string }>> {
+    try {
+      const body = new URLSearchParams({
+        message: text.trim(),
+        access_token: token
+      });
+      const response = await fetch(
+        graphUrl(`${encodeURIComponent(mediaOrCommentId)}/replies`),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString()
+        }
+      );
+      if (!response.ok) {
+        // Fallback: create top-level comment on media
+        const fallback = await fetch(graphUrl(`${encodeURIComponent(mediaOrCommentId)}/comments`), {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString()
+        });
+        if (!fallback.ok) {
+          throw mapHttpError(fallback.status, await fallback.text(), "reply to comment");
+        }
+        const data = (await fallback.json()) as { id?: string };
+        return {
+          ok: true,
+          data,
+          requestPayloadRedacted: JSON.stringify({ target: mediaOrCommentId, text_length: text.length }),
+          responsePayloadRedacted: JSON.stringify({ id: data.id ?? null })
+        };
+      }
+      const data = (await response.json()) as { id?: string };
+      return {
+        ok: true,
+        data,
+        requestPayloadRedacted: JSON.stringify({ target: mediaOrCommentId, text_length: text.length }),
+        responsePayloadRedacted: JSON.stringify({ id: data.id ?? null })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async hideComment(
+    commentId: string,
+    hide: boolean,
+    token: string
+  ): Promise<InstagramManagementResult<{ success?: boolean }>> {
+    try {
+      const body = new URLSearchParams({
+        hide: hide ? "true" : "false",
+        access_token: token
+      });
+      const response = await fetch(graphUrl(encodeURIComponent(commentId)), {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString()
+      });
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "hide comment");
+      }
+      return {
+        ok: true,
+        data: { success: true },
+        requestPayloadRedacted: JSON.stringify({ comment_id: commentId, hide }),
+        responsePayloadRedacted: JSON.stringify({ success: true })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async deleteComment(
+    commentId: string,
+    token: string
+  ): Promise<InstagramManagementResult<{ success?: boolean }>> {
+    try {
+      const params = new URLSearchParams({ access_token: token });
+      const response = await fetch(graphUrl(`${encodeURIComponent(commentId)}?${params}`), {
+        method: "DELETE"
+      });
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "delete comment");
+      }
+      return {
+        ok: true,
+        data: { success: true },
+        requestPayloadRedacted: JSON.stringify({ comment_id: commentId }),
+        responsePayloadRedacted: JSON.stringify({ success: true })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async deleteMedia(
+    mediaId: string,
+    token: string
+  ): Promise<InstagramManagementResult<{ success?: boolean }>> {
+    try {
+      const params = new URLSearchParams({ access_token: token });
+      const response = await fetch(graphUrl(`${encodeURIComponent(mediaId)}?${params}`), {
+        method: "DELETE"
+      });
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "delete media");
+      }
+      return {
+        ok: true,
+        data: { success: true },
+        requestPayloadRedacted: JSON.stringify({ media_id: mediaId }),
+        responsePayloadRedacted: JSON.stringify({ success: true })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async getMediaInsights(
+    mediaId: string,
+    token: string,
+    metrics: string[] = ["impressions", "reach", "likes", "comments", "saved", "shares"]
+  ): Promise<InstagramManagementResult<{ data: unknown[] }>> {
+    try {
+      const params = new URLSearchParams({
+        metric: metrics.join(","),
+        access_token: token
+      });
+      const response = await fetch(
+        graphUrl(`${encodeURIComponent(mediaId)}/insights?${params}`),
+        { method: "GET" }
+      );
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "media insights");
+      }
+      const body = (await response.json()) as { data?: unknown[] };
+      return {
+        ok: true,
+        data: { data: body.data ?? [] },
+        requestPayloadRedacted: JSON.stringify({ media_id: mediaId, metrics }),
+        responsePayloadRedacted: JSON.stringify({ metric_count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async getAccountInsights(
+    igUserId: string,
+    token: string,
+    metrics: string[] = ["impressions", "reach", "profile_views"]
+  ): Promise<InstagramManagementResult<{ data: unknown[] }>> {
+    try {
+      const params = new URLSearchParams({
+        metric: metrics.join(","),
+        period: "day",
+        access_token: token
+      });
+      const response = await fetch(
+        graphUrl(`${encodeURIComponent(igUserId)}/insights?${params}`),
+        { method: "GET" }
+      );
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "account insights");
+      }
+      const body = (await response.json()) as { data?: unknown[] };
+      return {
+        ok: true,
+        data: { data: body.data ?? [] },
+        requestPayloadRedacted: JSON.stringify({ metrics }),
+        responsePayloadRedacted: JSON.stringify({ metric_count: body.data?.length ?? 0 })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  async getPublishingLimit(
+    igUserId: string,
+    token: string
+  ): Promise<InstagramManagementResult<{ data: unknown }>> {
+    try {
+      const params = new URLSearchParams({
+        fields: "quota_usage,config",
+        access_token: token
+      });
+      const response = await fetch(
+        graphUrl(`${encodeURIComponent(igUserId)}/content_publishing_limit?${params}`),
+        { method: "GET" }
+      );
+      if (!response.ok) {
+        throw mapHttpError(response.status, await response.text(), "publishing limit");
+      }
+      const body = (await response.json()) as { data?: unknown };
+      return {
+        ok: true,
+        data: { data: body.data ?? body },
+        responsePayloadRedacted: JSON.stringify({ ok: true })
+      };
+    } catch (error: unknown) {
+      return this.toManagementError(error);
+    }
+  }
+
+  private toManagementError<T = unknown>(error: unknown): InstagramManagementResult<T> {
+    const err = error as { code?: string; message?: string };
     return {
-      status: "failed",
-      lastError: "Live Instagram post lookup is not enabled in v1. Use local publish_logs."
+      ok: false,
+      errorCode: err.code ?? "INSTAGRAM_API_ERROR",
+      errorMessage: err.message ?? "Instagram API request failed."
     };
   }
 
@@ -212,14 +612,11 @@ export class InstagramAdapter implements PlatformAdapter {
       body.set(key, value);
     }
 
-    const response = await fetch(
-      `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/${igUserId}/media`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: body.toString()
-      }
-    );
+    const response = await fetch(graphUrl(`${igUserId}/media`), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString()
+    });
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -240,10 +637,9 @@ export class InstagramAdapter implements PlatformAdapter {
         fields: "status_code,status",
         access_token: token
       });
-      const response = await fetch(
-        `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/${containerId}?${params.toString()}`,
-        { method: "GET" }
-      );
+      const response = await fetch(graphUrl(`${containerId}?${params.toString()}`), {
+        method: "GET"
+      });
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -275,14 +671,11 @@ export class InstagramAdapter implements PlatformAdapter {
       access_token: token
     });
 
-    const response = await fetch(
-      `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/${igUserId}/media_publish`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: body.toString()
-      }
-    );
+    const response = await fetch(graphUrl(`${igUserId}/media_publish`), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString()
+    });
 
     if (!response.ok) {
       const errorText = await response.text();

@@ -28,17 +28,32 @@ function parseVariantContent(contentJsonRaw: string | null): {
   link?: string | null;
   contentType?: string;
   mediaUrls: string[];
+  options: Record<string, unknown>;
 } {
-  let contentJson: { link?: string | null; contentType?: string; mediaUrls?: string[] } = {};
+  let contentJson: {
+    link?: string | null;
+    contentType?: string;
+    mediaUrls?: string[];
+    options?: Record<string, unknown>;
+  } = {};
   try {
     contentJson = contentJsonRaw ? (JSON.parse(contentJsonRaw) as typeof contentJson) : {};
   } catch {
     contentJson = {};
   }
+  const mediaUrls = Array.isArray(contentJson.mediaUrls) ? contentJson.mediaUrls : [];
+  const options =
+    contentJson.options && typeof contentJson.options === "object"
+      ? { ...contentJson.options }
+      : {};
+  if (!Array.isArray(options.mediaUrls)) {
+    options.mediaUrls = mediaUrls;
+  }
   return {
     link: contentJson.link,
     contentType: contentJson.contentType,
-    mediaUrls: Array.isArray(contentJson.mediaUrls) ? contentJson.mediaUrls : []
+    mediaUrls,
+    options
   };
 }
 
@@ -139,6 +154,12 @@ export async function processDueScheduledPosts(database: SocialMcpDatabase, now 
         throw new Error(`Missing connected account ${row.connectedAccountId}`);
       }
 
+      if (account.userId !== row.userId) {
+        throw new Error(
+          `Connected account ${row.connectedAccountId} does not belong to scheduled row user ${row.userId}`
+        );
+      }
+
       const content = parseVariantContent(variant.contentJson);
       const contentType = content.contentType as "text" | "link" | "image" | "carousel" | undefined;
       const adapter = requireAdapter(row.platform as Platform);
@@ -155,7 +176,7 @@ export async function processDueScheduledPosts(database: SocialMcpDatabase, now 
           text: variant.contentText ?? undefined,
           link: content.link ?? undefined,
           contentType,
-          options: { mediaUrls: content.mediaUrls }
+          options: content.options
         },
         token,
         account.platformAccountId

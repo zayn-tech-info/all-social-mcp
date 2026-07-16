@@ -6,9 +6,9 @@ This document tracks planned platform support. Capability details must be verifi
 
 | Order | Platform | Planned Scope | Status |
 |---:|---|---|---|
-| 1 | Threads | Validate, publish, schedule (local worker), status, **management** (list/replies/reply/hide/delete/insights/limits) | **Available** |
-| 2 | LinkedIn Personal | Validate, publish text/link/image/video, schedule via worker, local status | **Available** (Phase 7 done — publish assistant; not management) |
-| 3 | Instagram | Media publishing and scheduling where officially supported | **In progress** (Step 1 smoke test passed; OAuth + adapter pending) |
+| 1 | Threads | Full Meta API: publish (incl. topic tags, reply controls, text attachments), schedule, management, mentions, moderation, discovery/search, webhooks, oEmbed/intent helpers | **Available** |
+| 2 | LinkedIn Personal | Self-serve publish + engage (comment/like); schedule via worker; local status | **Available** (spec 0003 — no restricted/partner APIs) |
+| 3 | Instagram | Validate, publish single image + caption, schedule via worker, local status | **Available** (v1 image Tracer Bullet) |
 | 4 | Facebook Pages | Page publishing and scheduling where officially supported | Planned later |
 | 5 | Discord | Webhook/bot messages and scheduling | Planned later |
 | 6 | TikTok | Content posting flow and media validation | Planned later |
@@ -80,11 +80,17 @@ maxTextLength: 500
 maxMediaItems: 20
 ```
 
-**Management MCP tools (live, not scaffold):** `list_posts`, `get_post`, `fetch_comments`, `reply_to_comment`, `hide_comment`, `delete_post`, `get_analytics`, `get_platform_limits`.
+**Management MCP tools (live):** `list_posts`, `get_post`, `fetch_comments`, `reply_to_comment`, `hide_comment`, `delete_post`, `get_analytics`, `get_platform_limits`, `list_mentions`, `fetch_pending_replies`, `moderate_reply`, `lookup_threads_profile`, `list_public_profile_posts`, `search_threads`, `embed_threads_post`, `build_threads_compose_intent`.
 
-**Guards:** `reply_to_comment`, `hide_comment`, and `delete_post` require `dryRun: true` or `confirm: true`. Mutating calls write redacted rows to `publish_logs`.
+**Publish options (Threads `options`):** `topicTag`, `replyControl`, `enableReplyApprovals`, `supplementalText` or `textAttachment` object (≤10,000 chars).
 
-**Scopes:** reconnect after scope changes so the token includes `threads_read_replies`, `threads_manage_replies`, `threads_manage_mentions`, `threads_manage_insights`, `threads_delete`. Mentions OAuth is requested; a dedicated `list_mentions` tool is not shipped yet.
+**Guards:** `reply_to_comment`, `hide_comment`, `delete_post`, and `moderate_reply` require `dryRun: true` or `confirm: true`. Mutating calls write redacted rows to `publish_logs`.
+
+**Scopes:** `threads_basic`, `threads_content_publish`, `threads_read_replies`, `threads_manage_replies`, `threads_manage_mentions`, `threads_manage_insights`, `threads_delete`, `threads_profile_discovery`, `threads_keyword_search`. Reconnect after scope changes.
+
+**Webhooks:** `GET/POST /webhooks/threads` on the API app; events stored in `platform_webhook_events`; worker marks them processed. Set `THREADS_WEBHOOK_VERIFY_TOKEN` and subscribe to `replies`, `mentions`, `publish`, `delete` in the Meta app dashboard.
+
+**App Review:** discovery/search and webhooks for non-tester SaaS users require Meta Advanced Access and business verification.
 
 ### LinkedIn Personal (available)
 
@@ -96,45 +102,51 @@ supportsImages: true (one HTTPS URL → registerUpload + IMAGE)
 supportsShortVideo / LongVideo: true (one HTTPS URL → registerUpload + VIDEO)
 supportsCarousel: false
 supportsSchedulingNatively: false (SocialMCP worker)
-supportsAnalytics / Comments / Replies / Delete: false (r_member_social restricted)
+supportsAnalytics: false (restricted)
+supportsComments / Replies: true (socialActions comment; like via react_to_post)
+supportsDelete: false (restricted / not self-serve)
 requiresPublicMediaUrl: true (for image/video)
 maxTextLength: 3000
 maxMediaItems: 1
 ```
 
-**Publish MCP tools (live):** `connect_account`, `validate_post`, `publish_now`, `schedule_post`; `get_post_status` from local `publish_logs` only.
+**Live MCP tools:** `connect_account`, `validate_post`, `publish_now`, `schedule_post`, `reply_to_comment`, `react_to_post`; `get_post_status` from local `publish_logs` only.
+
+**Publish options:** `visibility` (`PUBLIC`|`CONNECTIONS`), `articleTitle`/`articleDescription`, `mediaTitle`/`mediaDescription`.
 
 **Media:** caption text required with image/video; do not combine `link` + media.
 
-**Not in MVP:** Threads-style management (`list_posts`, comments, replies, delete, insights). This connector is a **publish assistant**, not a full LinkedIn inbox/manager.
+**Not available on self-serve:** list/read own posts (`r_member_social` closed), delete, insights, mentions, webhooks, Company Pages / Community Management.
 
-**MVP scopes** (`LINKEDIN_OAUTH_SCOPE_STRING`): `openid profile email w_member_social` (space-delimited).  
-**Publish API:** `POST https://api.linkedin.com/v2/ugcPosts`. Details: [`docs/platform-setup/linkedin.md`](platform-setup/linkedin.md).
+**Scopes** (`LINKEDIN_OAUTH_SCOPE_STRING`): `openid profile email w_member_social` (space-delimited).  
+**Publish API:** `POST https://api.linkedin.com/v2/ugcPosts`. Engage: `/v2/socialActions/{urn}/comments` and `/likes`. Details: [`docs/platform-setup/linkedin.md`](platform-setup/linkedin.md), [`docs/specs/0003-linkedin-self-serve-surface.md`](specs/0003-linkedin-self-serve-surface.md).
 
-### Instagram (in progress)
+### Instagram (available)
 
 ```text
-status: in_progress
+status: available
 supportsText: false (caption only; media required)
 supportsLinks: true (caption text only)
-supportsImages: true (JPEG, public HTTPS URL)
-supportsCarousel: planned after single image
-supportsShortVideo / LongVideo / Reels: planned after single image
+supportsImages: true (public HTTPS JPEG/PNG)
+supportsCarousel: true (≤10 child items)
+supportsShortVideo / LongVideo / Reels: true (VIDEO / REELS containers)
 supportsSchedulingNatively: false (SocialMCP worker)
-supportsAnalytics / Comments / Replies / Delete: false (deferred)
+supportsAnalytics / Comments / Replies / Delete: true
 requiresPublicMediaUrl: true
-maxTextLength: ~2200 (caption)
-maxMediaItems: 10 (carousel; v1 starts with 1)
-publishingLimit: 100 posts / 24h per IG account
+maxTextLength: 2200 (caption)
+maxMediaItems: 10
+publishingLimit: 100 posts / 24h (get_platform_limits → content_publishing_limit)
+stories: options.instagramProduct=STORIES
+webhooks: GET/POST /webhooks/instagram
 ```
 
-**Today:** Step 1 Graph API smoke test passed (lookup + publish via Explorer token).  
-**Not wired yet:** `connect_account`, adapter, worker, MCP publish tools.
+**MCP tools (live):** `connect_account`, `validate_post`, `publish_now`, `schedule_post`, `list_posts`, `get_post`, `fetch_comments`, `reply_to_comment`, `hide_comment`, `delete_post`, `get_analytics`, `get_platform_limits`; `get_post_status` live Graph lookup when media id exists.
 
-**OAuth path:** Facebook Login on `graph.facebook.com` (same Meta app as Threads).  
-**Scopes:** `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`, `business_management`.  
-**Publish API:** `POST /{ig-id}/media` → poll `status_code` → `POST /{ig-id}/media_publish`.  
-Details: [`docs/platform-setup/instagram.md`](platform-setup/instagram.md).
+**OAuth path:** Facebook Login on `graph.facebook.com` (Instagram Meta app via `META_CLIENT_ID` / `META_CLIENT_SECRET`; separate from Threads `THREADS_*`).  
+**Scopes:** `instagram_basic`, `instagram_content_publish`, `instagram_manage_comments`, `instagram_manage_insights`, `pages_show_list`, `pages_read_engagement`, `business_management`.  
+**Publish API:** `POST /{ig-id}/media` → poll `status_code` → `POST /{ig-id}/media_publish` (IMAGE / VIDEO / REELS / CAROUSEL / STORIES).  
+Details: [`docs/platform-setup/instagram.md`](platform-setup/instagram.md).  
+Specs: [`0001`](specs/0001-instagram-publish-adapter.md) (v1 image), [`0004`](specs/0004-instagram-full-graph.md) (full Graph).
 
 ## Special Guards
 

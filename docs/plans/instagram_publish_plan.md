@@ -1,10 +1,10 @@
 # Instagram Publish — Step-by-Step Plan
 
-**Status:** Planning (not started)  
+**Status:** Shipped (v1 image Tracer Bullet) — 2026-07-13  
 **Last researched:** 2026-07-13  
-**Scope:** Instagram publish + schedule only (v1). No Facebook Pages connector yet. No comment/management tools in v1.  
+**Scope:** Instagram publish + schedule only (v1). No Facebook Pages connector yet. No comment/management tools in v1. Video / Reels / carousel remain follow-ups.  
 **Depends on:** Existing SocialMCP core (MCP tools, worker, adapter registry, OAuth API).  
-**Related:** `[docs/scope/scope.md](../scope/scope.md)` feature 7 · `[docs/platform-capabilities.md](../platform-capabilities.md)`
+**Related:** `[docs/scope/scope.md](../scope/scope.md)` feature 7 · `[docs/platform-capabilities.md](../platform-capabilities.md)` · `[docs/specs/0001-instagram-publish-adapter.md](../specs/0001-instagram-publish-adapter.md)`
 
 ---
 
@@ -296,7 +296,7 @@ On success, results are written to `docs/plans/instagram_step1_results.md`.
 
 - [x] Create `docs/platform-setup/instagram.md` (mirror structure of `threads.md` and `linkedin.md`).
 - [x] Record official doc URLs, last verified date, scopes, redirect URI, limits, and troubleshooting.
-- [x] Update `docs/platform-capabilities.md` Instagram section from `planned` to `in progress`.
+- [x] Update `docs/platform-capabilities.md` Instagram section from `planned` to `in progress`, then to **Available** when adapter shipped.
 
 **Done when:** a developer can follow the doc without this plan file.
 

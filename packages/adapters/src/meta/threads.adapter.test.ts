@@ -78,6 +78,20 @@ describe("ThreadsAdapter", () => {
       expect(result.valid).toBe(false);
       expect(result.errors[0]).toContain("cannot exceed 20 media items");
     });
+
+    it("should reject invalid replyControl and oversized supplemental text", async () => {
+      const result = await adapter.validatePost({
+        platforms: ["threads"],
+        text: "Hello",
+        options: {
+          replyControl: "invalid_value",
+          supplementalText: "a".repeat(10_001)
+        }
+      });
+      expect(result.valid).toBe(false);
+      expect(result.errors.some((e) => e.includes("replyControl"))).toBe(true);
+      expect(result.errors.some((e) => e.includes("10000"))).toBe(true);
+    });
   });
 
   describe("publishPost", () => {
@@ -135,6 +149,36 @@ describe("ThreadsAdapter", () => {
       const createCall = fetchMock.mock.calls[1]?.[0] as string;
       expect(createCall).toContain("text=Check+this");
       expect(createCall).toContain(encodeURIComponent("https://example.com/page"));
+    });
+
+    it("passes topic_tag, reply_control, and text_attachment on publish", async () => {
+      fetchMock
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ id: "threads_user_1" }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ id: "container_text_123" }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ status: "FINISHED" }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ id: "post_text_999" }) });
+
+      const result = await adapter.publishPost(
+        {
+          platforms: ["threads"],
+          text: "Tagged post",
+          options: {
+            topicTag: "ai",
+            replyControl: "followers_only",
+            enableReplyApprovals: true,
+            supplementalText: "Long form body"
+          }
+        },
+        "mock_token",
+        "user_1"
+      );
+
+      expect(result.ok).toBe(true);
+      const createCall = String(fetchMock.mock.calls[1]?.[0]);
+      expect(createCall).toContain("topic_tag=ai");
+      expect(createCall).toContain("reply_control=followers_only");
+      expect(createCall).toContain("enable_reply_approvals=true");
+      expect(createCall).toContain("text_attachment=");
     });
 
     it("maps 429 on container creation to RATE_LIMITED", async () => {
@@ -459,6 +503,93 @@ describe("ThreadsAdapter", () => {
       const result = await adapter.getPublishingLimit("mock_token");
       expect(result.ok).toBe(true);
       expect(String(fetchMock.mock.calls[0]?.[0])).toContain("threads_publishing_limit");
+    });
+
+    it("listMentions calls /me/mentions", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: [{ id: "m1" }] })
+      });
+
+      const result = await adapter.listMentions("mock_token", { limit: 5 });
+      expect(result.ok).toBe(true);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/me/mentions");
+    });
+
+    it("listPendingReplies and managePendingReply hit moderation endpoints", async () => {
+      fetchMock
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: "pending_1", reply_approval_status: "pending" }] })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ success: true })
+        });
+
+      const pending = await adapter.listPendingReplies("media_1", "mock_token", {
+        approvalStatus: "pending"
+      });
+      const moderated = await adapter.managePendingReply("pending_1", true, "mock_token");
+
+      expect(pending.ok).toBe(true);
+      expect(moderated.ok).toBe(true);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/pending_replies");
+      expect(String(fetchMock.mock.calls[1]?.[0])).toContain("/manage_pending_reply");
+    });
+
+    it("lookupProfile and listProfilePosts call discovery endpoints", async () => {
+      fetchMock
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ username: "threads", follower_count: 1000 })
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: "p1" }] })
+        });
+
+      const profile = await adapter.lookupProfile("threads", "mock_token");
+      const posts = await adapter.listProfilePosts("threads", "mock_token", { limit: 3 });
+
+      expect(profile.ok).toBe(true);
+      expect(posts.ok).toBe(true);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/profile_lookup");
+      expect(String(fetchMock.mock.calls[1]?.[0])).toContain("/profile_posts");
+    });
+
+    it("searchThreads calls keyword_search", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ data: [{ id: "s1" }] })
+      });
+
+      const result = await adapter.searchThreads("mock_token", {
+        q: "meta",
+        searchMode: "TAG"
+      });
+      expect(result.ok).toBe(true);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/keyword_search");
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("search_mode=TAG");
+    });
+
+    it("getOEmbed and buildComposeIntentUrl work without token", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ html: "<blockquote>embed</blockquote>" })
+      });
+
+      const embed = await adapter.getOEmbed("https://www.threads.net/@meta/post/abc");
+      const intent = adapter.buildComposeIntentUrl({
+        text: "Hello",
+        topicTag: "ai",
+        replyControl: "everyone"
+      });
+
+      expect(embed.ok).toBe(true);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/oembed");
+      expect(intent.url).toContain("threads.net/intent/post");
+      expect(intent.url).toContain("topic_tag=ai");
     });
   });
 });

@@ -60,39 +60,51 @@ export const getPostStatusSchema = {
 };
 
 const threadsPlatformOptional = z.literal("threads").optional();
+const metaManagementPlatformOptional = z.enum(["threads", "instagram"]).optional();
+const engagePlatformOptional = z.enum(["threads", "linkedin_personal", "instagram"]).optional();
 const connectedAccountIdOptional = z.string().trim().min(1).optional();
 
 export const listPostsSchema = {
-  platform: threadsPlatformOptional,
+  platform: metaManagementPlatformOptional,
   limit: z.number().int().positive().max(100).optional(),
   connectedAccountId: connectedAccountIdOptional
 };
 
 export const getPostSchema = {
-  platform: threadsPlatformOptional,
+  platform: metaManagementPlatformOptional,
   platformPostId: z.string().trim().min(1),
   connectedAccountId: connectedAccountIdOptional
 };
 
 export const fetchCommentsSchema = {
-  platform: threadsPlatformOptional,
+  platform: metaManagementPlatformOptional,
   platformPostId: z.string().trim().min(1),
   mode: z.enum(["replies", "conversation"]).optional(),
   connectedAccountId: connectedAccountIdOptional
 };
 
 export const replyToCommentSchema = {
-  platform: threadsPlatformOptional,
+  platform: engagePlatformOptional,
   platformPostId: z.string().trim().min(1),
   text: z.string().min(1),
   mediaUrls: z.array(z.string().url()).optional(),
+  options: z.record(z.unknown()).optional(),
+  dryRun: z.boolean().optional(),
+  confirm: z.boolean().optional(),
+  connectedAccountId: connectedAccountIdOptional
+};
+
+export const reactToPostSchema = {
+  platform: z.literal("linkedin_personal").optional(),
+  platformPostId: z.string().trim().min(1),
+  reaction: z.literal("like").optional(),
   dryRun: z.boolean().optional(),
   confirm: z.boolean().optional(),
   connectedAccountId: connectedAccountIdOptional
 };
 
 export const hideCommentSchema = {
-  platform: threadsPlatformOptional,
+  platform: metaManagementPlatformOptional,
   replyId: z.string().trim().min(1),
   hide: z.boolean(),
   dryRun: z.boolean().optional(),
@@ -101,7 +113,7 @@ export const hideCommentSchema = {
 };
 
 export const deletePostSchema = {
-  platform: threadsPlatformOptional,
+  platform: metaManagementPlatformOptional,
   platformPostId: z.string().trim().min(1),
   dryRun: z.boolean().optional(),
   confirm: z.boolean().optional(),
@@ -109,47 +121,119 @@ export const deletePostSchema = {
 };
 
 export const getAnalyticsSchema = {
-  platform: threadsPlatformOptional,
+  platform: metaManagementPlatformOptional,
   platformPostId: z.string().trim().min(1).optional(),
   scope: z.enum(["post", "profile", "both"]).optional(),
-  metrics: z.array(z.string().trim().min(1)).optional(),
+  metrics: z
+    .array(z.string().trim().min(1))
+    .optional()
+    .describe(
+      "Override default metrics. Threads post: views, likes, replies, reposts, quotes, shares. Instagram media: impressions, reach, likes, comments, saved, shares."
+    ),
   connectedAccountId: connectedAccountIdOptional
 };
 
 export const getPlatformLimitsSchema = {
-  platform: threadsPlatformOptional,
+  platform: metaManagementPlatformOptional,
   connectedAccountId: connectedAccountIdOptional
+};
+
+export const listMentionsSchema = {
+  platform: threadsPlatformOptional,
+  limit: z.number().int().positive().max(100).optional(),
+  connectedAccountId: connectedAccountIdOptional
+};
+
+export const fetchPendingRepliesSchema = {
+  platform: threadsPlatformOptional,
+  platformPostId: z.string().trim().min(1),
+  approvalStatus: z.enum(["pending", "ignored"]).optional(),
+  reverse: z.boolean().optional(),
+  connectedAccountId: connectedAccountIdOptional
+};
+
+export const moderateReplySchema = {
+  platform: threadsPlatformOptional,
+  replyId: z.string().trim().min(1),
+  action: z.enum(["approve", "ignore"]),
+  dryRun: z.boolean().optional(),
+  confirm: z.boolean().optional(),
+  connectedAccountId: connectedAccountIdOptional
+};
+
+export const lookupThreadsProfileSchema = {
+  platform: threadsPlatformOptional,
+  username: z.string().trim().min(1),
+  connectedAccountId: connectedAccountIdOptional
+};
+
+export const listPublicProfilePostsSchema = {
+  platform: threadsPlatformOptional,
+  username: z.string().trim().min(1),
+  limit: z.number().int().positive().max(100).optional(),
+  connectedAccountId: connectedAccountIdOptional
+};
+
+export const searchThreadsSchema = {
+  platform: threadsPlatformOptional,
+  q: z.string().trim().min(1),
+  searchMode: z.enum(["KEYWORD", "TAG"]).optional(),
+  authorUsername: z.string().trim().min(1).optional(),
+  limit: z.number().int().positive().max(100).optional(),
+  connectedAccountId: connectedAccountIdOptional
+};
+
+export const embedThreadsPostSchema = {
+  platform: threadsPlatformOptional,
+  postUrl: z.string().url()
+};
+
+export const buildThreadsComposeIntentSchema = {
+  platform: threadsPlatformOptional,
+  text: z.string().optional(),
+  topicTag: z.string().trim().min(1).optional(),
+  replyControl: z.string().trim().min(1).optional(),
+  replyToUrl: z.string().url().optional()
 };
 
 export type UnifiedPostInput = z.infer<typeof unifiedPostInputSchema>;
 export type SchedulePostInput = z.infer<typeof schedulePostInputSchema>;
 export type ListPostsInput = {
-  platform?: "threads";
+  platform?: "threads" | "instagram";
   limit?: number;
   connectedAccountId?: string;
 };
 export type GetPostInput = {
-  platform?: "threads";
+  platform?: "threads" | "instagram";
   platformPostId: string;
   connectedAccountId?: string;
 };
 export type FetchCommentsInput = {
-  platform?: "threads";
+  platform?: "threads" | "instagram";
   platformPostId: string;
   mode?: "replies" | "conversation";
   connectedAccountId?: string;
 };
 export type ReplyToCommentInput = {
-  platform?: "threads";
+  platform?: "threads" | "linkedin_personal" | "instagram";
   platformPostId: string;
   text: string;
   mediaUrls?: string[];
+  options?: Record<string, unknown>;
+  dryRun?: boolean;
+  confirm?: boolean;
+  connectedAccountId?: string;
+};
+export type ReactToPostInput = {
+  platform?: "linkedin_personal";
+  platformPostId: string;
+  reaction?: "like";
   dryRun?: boolean;
   confirm?: boolean;
   connectedAccountId?: string;
 };
 export type HideCommentInput = {
-  platform?: "threads";
+  platform?: "threads" | "instagram";
   replyId: string;
   hide: boolean;
   dryRun?: boolean;
@@ -157,20 +241,70 @@ export type HideCommentInput = {
   connectedAccountId?: string;
 };
 export type DeletePostInput = {
-  platform?: "threads";
+  platform?: "threads" | "instagram";
   platformPostId: string;
   dryRun?: boolean;
   confirm?: boolean;
   connectedAccountId?: string;
 };
 export type GetAnalyticsInput = {
-  platform?: "threads";
+  platform?: "threads" | "instagram";
   platformPostId?: string;
   scope?: "post" | "profile" | "both";
   metrics?: string[];
   connectedAccountId?: string;
 };
 export type GetPlatformLimitsInput = {
-  platform?: "threads";
+  platform?: "threads" | "instagram";
   connectedAccountId?: string;
+};
+export type ListMentionsInput = {
+  platform?: "threads";
+  limit?: number;
+  connectedAccountId?: string;
+};
+export type FetchPendingRepliesInput = {
+  platform?: "threads";
+  platformPostId: string;
+  approvalStatus?: "pending" | "ignored";
+  reverse?: boolean;
+  connectedAccountId?: string;
+};
+export type ModerateReplyInput = {
+  platform?: "threads";
+  replyId: string;
+  action: "approve" | "ignore";
+  dryRun?: boolean;
+  confirm?: boolean;
+  connectedAccountId?: string;
+};
+export type LookupThreadsProfileInput = {
+  platform?: "threads";
+  username: string;
+  connectedAccountId?: string;
+};
+export type ListPublicProfilePostsInput = {
+  platform?: "threads";
+  username: string;
+  limit?: number;
+  connectedAccountId?: string;
+};
+export type SearchThreadsInput = {
+  platform?: "threads";
+  q: string;
+  searchMode?: "KEYWORD" | "TAG";
+  authorUsername?: string;
+  limit?: number;
+  connectedAccountId?: string;
+};
+export type EmbedThreadsPostInput = {
+  platform?: "threads";
+  postUrl: string;
+};
+export type BuildThreadsComposeIntentInput = {
+  platform?: "threads";
+  text?: string;
+  topicTag?: string;
+  replyControl?: string;
+  replyToUrl?: string;
 };

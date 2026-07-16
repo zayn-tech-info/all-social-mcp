@@ -305,6 +305,59 @@ describe("processDueScheduledPosts", () => {
     expect(row?.lastError).toContain("retry 1/3");
   });
 
+  // covers: AC-4
+  it("fails permanently when connected account belongs to another user", async () => {
+    const key = Buffer.from(process.env.TOKEN_ENCRYPTION_KEY!, "base64");
+    await database.db.insert(users).values([
+      { id: "user_1", displayName: "Owner" },
+      { id: "user_2", displayName: "Other" }
+    ]);
+    await database.db.insert(connectedAccounts).values({
+      id: "acct_other",
+      userId: "user_2",
+      platform: "threads",
+      platformAccountId: "threads_2",
+      platformUsername: "other",
+      accessTokenEncrypted: encryptSecret("token", key),
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+      status: "active",
+      metadataJson: JSON.stringify({ tokenIssuedAt: new Date().toISOString() })
+    });
+    await database.db.insert(posts).values({
+      id: "post_1",
+      userId: "user_1",
+      baseContent: "{}",
+      status: "scheduled"
+    });
+    await database.db.insert(postVariants).values({
+      id: "variant_1",
+      postId: "post_1",
+      platform: "threads",
+      connectedAccountId: "acct_other",
+      contentText: "Mismatch",
+      contentJson: JSON.stringify({ mediaUrls: [] })
+    });
+    await database.db.insert(scheduledPosts).values({
+      id: "sched_mismatch",
+      postVariantId: "variant_1",
+      userId: "user_1",
+      platform: "threads",
+      connectedAccountId: "acct_other",
+      publishAt: new Date(Date.now() - 60_000).toISOString(),
+      status: "scheduled",
+      attemptCount: 0,
+      idempotencyKey: "ownership-mismatch-key"
+    });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    await processDueScheduledPosts(database);
+    const [row] = await database.db.select().from(scheduledPosts);
+
+    expect(row?.status).toBe("failed");
+    expect(row?.lastError).toContain("does not belong");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it("marks auth failures as permanently failed without retry", async () => {
     const key = Buffer.from(process.env.TOKEN_ENCRYPTION_KEY!, "base64");
     await database.db.insert(users).values({ id: "user_1", displayName: "Dev" });
@@ -374,7 +427,9 @@ function applyMigrations(sqlite: { exec: (sql: string) => void }): void {
   for (const migration of [
     "../../../packages/database/drizzle/0000_opposite_doctor_doom.sql",
     "../../../packages/database/drizzle/0001_past_meggan.sql",
-    "../../../packages/database/drizzle/0002_scheduled_original_publish.sql"
+    "../../../packages/database/drizzle/0002_scheduled_original_publish.sql",
+    "../../../packages/database/drizzle/0003_crazy_caretaker.sql",
+    "../../../packages/database/drizzle/0004_multi_tenant_identity.sql"
   ]) {
     const sql = readFileSync(new URL(migration, import.meta.url), "utf8");
     sqlite.exec(sql);

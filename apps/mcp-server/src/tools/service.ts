@@ -11,10 +11,13 @@ import {
   buildFacebookLoginAuthorizeUrl,
   isPublishablePlatform,
   requireAdapter,
-  ThreadsAdapter
+  ThreadsAdapter,
+  LinkedInAdapter,
+  InstagramAdapter,
+  parseThreadsPublishExtras
 } from "@socialmcp/adapters";
-import { eq, inArray, or } from "drizzle-orm";
-import { ensureLocalDefaultUser, type ToolContext } from "../lib/context.js";
+import { and, eq, inArray, or } from "drizzle-orm";
+import { ensureCurrentUser, IdentityError, type ToolContext } from "../lib/context.js";
 import { collectOptionMediaUrls, assertHttpsMediaUrls } from "../lib/media.js";
 import {
   assertPublishablePlatforms,
@@ -28,15 +31,24 @@ import {
 } from "../lib/platforms.js";
 import { requireDryRunOrConfirmation, ToolSafetyError } from "../lib/safety.js";
 import type {
+  BuildThreadsComposeIntentInput,
   DeletePostInput,
+  EmbedThreadsPostInput,
   FetchCommentsInput,
+  FetchPendingRepliesInput,
   GetAnalyticsInput,
   GetPlatformLimitsInput,
   GetPostInput,
   HideCommentInput,
+  ListMentionsInput,
   ListPostsInput,
+  ListPublicProfilePostsInput,
+  LookupThreadsProfileInput,
+  ModerateReplyInput,
+  ReactToPostInput,
   ReplyToCommentInput,
   SchedulePostInput,
+  SearchThreadsInput,
   UnifiedPostInput
 } from "./schemas.js";
 
@@ -58,6 +70,25 @@ interface ConnectedAccountPublic {
 
 function getThreadsAdapter(): ThreadsAdapter {
   return requireAdapter("threads") as ThreadsAdapter;
+}
+
+function getLinkedInAdapter(): LinkedInAdapter {
+  return requireAdapter("linkedin_personal") as LinkedInAdapter;
+}
+
+function getInstagramAdapter(): InstagramAdapter {
+  return requireAdapter("instagram") as InstagramAdapter;
+}
+
+async function requireUser(context: ToolContext): Promise<string> {
+  try {
+    return await ensureCurrentUser(context);
+  } catch (error) {
+    if (error instanceof IdentityError) {
+      throw new ToolSafetyError(error.code, error.message);
+    }
+    throw error;
+  }
 }
 
 export async function listPlatformsTool() {
@@ -97,6 +128,7 @@ function redirectUriForPlatform(context: ToolContext, platform: Platform): strin
 }
 
 export async function connectAccountTool(context: ToolContext, input: { platform: Platform }) {
+  const userId = await requireUser(context);
   const oauthProvider = oauthProviderForPlatform(input.platform);
   const redirectUri = redirectUriForPlatform(context, input.platform);
   const liveConnect = isPublishablePlatform(input.platform);
@@ -104,6 +136,7 @@ export async function connectAccountTool(context: ToolContext, input: { platform
     provider: oauthProvider,
     platform: input.platform,
     redirectUri,
+    userId,
     metadata: { scaffoldOnly: !liveConnect, source: "mcp.connect_account" }
   });
 
@@ -205,7 +238,11 @@ export async function connectAccountTool(context: ToolContext, input: { platform
 }
 
 export async function listConnectedAccountsTool(context: ToolContext, input: { platform?: Platform }) {
-  const rows = await context.database.db.select().from(connectedAccounts);
+  await requireUser(context);
+  const rows = await context.database.db
+    .select()
+    .from(connectedAccounts)
+    .where(eq(connectedAccounts.userId, context.userId));
   const accounts = rows
     .filter((account) => !input.platform || account.platform === input.platform)
     .map(toPublicConnectedAccount);
@@ -260,7 +297,7 @@ export async function validatePostTool(context: ToolContext, input: UnifiedPostI
 
 export async function createDraftTool(context: ToolContext, input: UnifiedPostInput) {
   assertValidPostInput(input);
-  const userId = await ensureLocalDefaultUser(context);
+  const userId = await requireUser(context);
   const postId = randomUUID();
   const baseContent = buildBaseContent(input);
 
@@ -430,7 +467,7 @@ export async function schedulePostTool(context: ToolContext, input: SchedulePost
     };
   }
 
-  const userId = await ensureLocalDefaultUser(context);
+  const userId = await requireUser(context);
   const postId = randomUUID();
   const publishAt = new Date(input.scheduledAt).toISOString();
 
@@ -462,7 +499,11 @@ export async function schedulePostTool(context: ToolContext, input: SchedulePost
       contentJson: JSON.stringify({
         link: input.link ?? null,
         contentType: inferContentTypeForPlatform(platform, input),
-        mediaUrls
+        mediaUrls,
+        options: {
+          ...(input.options ?? {}),
+          mediaUrls
+        }
       }),
       mediaAssetIdsJson: JSON.stringify(input.mediaAssetIds ?? []),
       validationStatus: "valid",
@@ -526,7 +567,7 @@ export async function publishNowTool(context: ToolContext, input: UnifiedPostInp
     };
   }
 
-  const userId = await ensureLocalDefaultUser(context);
+  const userId = await requireUser(context);
   const results: Record<string, unknown> = {};
   let overallOk = true;
 
@@ -622,7 +663,11 @@ export async function publishNowTool(context: ToolContext, input: UnifiedPostInp
 }
 
 export async function getScheduledPostsTool(context: ToolContext, input: { platform?: Platform; status?: string }) {
-  const rows = await context.database.db.select().from(scheduledPosts);
+  await requireUser(context);
+  const rows = await context.database.db
+    .select()
+    .from(scheduledPosts)
+    .where(eq(scheduledPosts.userId, context.userId));
   const scheduled = rows
     .filter((row) => !input.platform || row.platform === input.platform)
     .filter((row) => !input.status || row.status === input.status)
@@ -654,10 +699,11 @@ export async function cancelScheduledPostTool(
   input: { scheduledPostId: string; dryRun?: boolean; confirm?: boolean }
 ) {
   requireDryRunOrConfirmation(input, "cancel_scheduled_post");
+  await requireUser(context);
   const [existing] = await context.database.db
     .select()
     .from(scheduledPosts)
-    .where(eq(scheduledPosts.id, input.scheduledPostId))
+    .where(and(eq(scheduledPosts.id, input.scheduledPostId), eq(scheduledPosts.userId, context.userId)))
     .limit(1);
 
   if (!existing) {
@@ -694,25 +740,40 @@ export async function getPostStatusTool(context: ToolContext, input: { postId?: 
     throw new ToolSafetyError("POST_STATUS_TARGET_REQUIRED", "Provide postId or scheduledPostId.");
   }
 
+  await requireUser(context);
+
   const postRows = input.postId
-    ? await context.database.db.select().from(posts).where(eq(posts.id, input.postId)).limit(1)
+    ? await context.database.db
+        .select()
+        .from(posts)
+        .where(and(eq(posts.id, input.postId), eq(posts.userId, context.userId)))
+        .limit(1)
     : [];
 
   const scheduledRows = input.scheduledPostId
-    ? await context.database.db.select().from(scheduledPosts).where(eq(scheduledPosts.id, input.scheduledPostId)).limit(1)
-    : input.postId
+    ? await context.database.db
+        .select()
+        .from(scheduledPosts)
+        .where(and(eq(scheduledPosts.id, input.scheduledPostId), eq(scheduledPosts.userId, context.userId)))
+        .limit(1)
+    : input.postId && postRows[0]
       ? await getScheduledRowsForPost(context, input.postId)
       : [];
 
   let logRows =
-    input.scheduledPostId
+    input.scheduledPostId && scheduledRows[0]
       ? await context.database.db
           .select()
           .from(publishLogs)
-          .where(eq(publishLogs.scheduledPostId, input.scheduledPostId))
+          .where(
+            and(
+              eq(publishLogs.scheduledPostId, input.scheduledPostId),
+              eq(publishLogs.userId, context.userId)
+            )
+          )
       : [];
 
-  if (logRows.length === 0 && input.postId) {
+  if (logRows.length === 0 && input.postId && postRows[0]) {
     const variants = await context.database.db.select().from(postVariants).where(eq(postVariants.postId, input.postId));
     const variantIds = variants.map((variant) => variant.id);
     const scheduledForPost = await getScheduledRowsForPost(context, input.postId);
@@ -726,24 +787,30 @@ export async function getPostStatusTool(context: ToolContext, input: { postId?: 
       conditions.push(inArray(publishLogs.scheduledPostId, scheduledIds));
     }
 
+    const ownedLogs = eq(publishLogs.userId, context.userId);
     if (conditions.length === 1) {
-      logRows = await context.database.db.select().from(publishLogs).where(conditions[0]!);
+      logRows = await context.database.db.select().from(publishLogs).where(and(conditions[0]!, ownedLogs));
     } else if (conditions.length > 1) {
-      logRows = await context.database.db.select().from(publishLogs).where(or(...conditions));
+      logRows = await context.database.db.select().from(publishLogs).where(and(or(...conditions), ownedLogs));
     }
   }
 
   const platformStatuses: Array<Record<string, unknown>> = [];
 
   for (const log of logRows) {
-    if (log.platform !== "threads" || !log.platformPostId || !log.connectedAccountId) {
+    if (!log.platformPostId || !log.connectedAccountId) {
+      continue;
+    }
+    if (log.platform !== "threads" && log.platform !== "instagram") {
       continue;
     }
 
     const [account] = await context.database.db
       .select()
       .from(connectedAccounts)
-      .where(eq(connectedAccounts.id, log.connectedAccountId))
+      .where(
+        and(eq(connectedAccounts.id, log.connectedAccountId), eq(connectedAccounts.userId, context.userId))
+      )
       .limit(1);
 
     if (!account) {
@@ -751,19 +818,28 @@ export async function getPostStatusTool(context: ToolContext, input: { postId?: 
     }
 
     try {
-      const { token } = await getValidThreadsTokenForAccount(context.database, account);
-      const threadsAdapter = getThreadsAdapter();
-      const live = await threadsAdapter.getPostStatus?.(log.platformPostId, token);
-      if (live) {
+      if (log.platform === "threads") {
+        const { token } = await getValidThreadsTokenForAccount(context.database, account);
+        const live = await getThreadsAdapter().getPostStatus?.(log.platformPostId, token);
+        if (live) {
+          platformStatuses.push({
+            platform: "threads",
+            platformPostId: log.platformPostId,
+            ...live
+          });
+        }
+      } else {
+        const resolved = await getValidTokenForPlatform(context.database, "instagram", account);
+        const live = await getInstagramAdapter().getPostStatus(log.platformPostId, resolved.token);
         platformStatuses.push({
-          platform: "threads",
+          platform: "instagram",
           platformPostId: log.platformPostId,
           ...live
         });
       }
     } catch (error) {
       platformStatuses.push({
-        platform: "threads",
+        platform: log.platform,
         platformPostId: log.platformPostId,
         status: "failed",
         lastError: error instanceof Error ? error.message : "Failed to fetch platform status"
@@ -805,61 +881,93 @@ export async function getPostStatusTool(context: ToolContext, input: { postId?: 
 }
 
 export async function listPostsTool(context: ToolContext, input: ListPostsInput) {
-  assertThreadsPlatform(input.platform);
-  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
-  const result = await getThreadsAdapter().listPosts(token, { limit: input.limit });
+  const platform = assertThreadsOrInstagram(input.platform);
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    platform,
+    input.connectedAccountId
+  );
+
+  const result =
+    platform === "instagram"
+      ? await getInstagramAdapter().listMedia(account.platformAccountId, token, { limit: input.limit })
+      : await getThreadsAdapter().listPosts(token, { limit: input.limit });
   await markReconnectIfAuthError(context, account.id, result);
 
   return {
     ...result,
-    platform: "threads" as const,
+    platform,
     connectedAccountId: account.id,
     tokenRefreshed: refreshed
   };
 }
 
 export async function getPostTool(context: ToolContext, input: GetPostInput) {
-  assertThreadsPlatform(input.platform);
-  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
-  const result = await getThreadsAdapter().getPost(input.platformPostId, token);
+  const platform = assertThreadsOrInstagram(input.platform);
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    platform,
+    input.connectedAccountId
+  );
+
+  const result =
+    platform === "instagram"
+      ? await getInstagramAdapter().getMedia(input.platformPostId, token)
+      : await getThreadsAdapter().getPost(input.platformPostId, token);
   await markReconnectIfAuthError(context, account.id, result);
 
   return {
     ...result,
-    platform: "threads" as const,
+    platform,
     connectedAccountId: account.id,
     tokenRefreshed: refreshed
   };
 }
 
 export async function fetchCommentsTool(context: ToolContext, input: FetchCommentsInput) {
-  assertThreadsPlatform(input.platform);
-  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const platform = assertThreadsOrInstagram(input.platform);
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    platform,
+    input.connectedAccountId
+  );
   const mode = input.mode ?? "replies";
-  const result =
-    mode === "conversation"
-      ? await getThreadsAdapter().listConversation(input.platformPostId, token)
-      : await getThreadsAdapter().listReplies(input.platformPostId, token);
+
+  let result;
+  if (platform === "instagram") {
+    result = await getInstagramAdapter().listComments(input.platformPostId, token);
+  } else {
+    result =
+      mode === "conversation"
+        ? await getThreadsAdapter().listConversation(input.platformPostId, token)
+        : await getThreadsAdapter().listReplies(input.platformPostId, token);
+  }
   await markReconnectIfAuthError(context, account.id, result);
 
   return {
     ...result,
-    platform: "threads" as const,
+    platform,
     connectedAccountId: account.id,
     tokenRefreshed: refreshed,
-    mode
+    mode: platform === "instagram" ? "replies" : mode
   };
 }
 
 export async function replyToCommentTool(context: ToolContext, input: ReplyToCommentInput) {
-  assertThreadsPlatform(input.platform);
+  const platform = input.platform ?? "threads";
+  if (platform !== "threads" && platform !== "linkedin_personal" && platform !== "instagram") {
+    throw new ToolSafetyError(
+      "PLATFORM_NOT_SUPPORTED",
+      `reply_to_comment supports threads, linkedin_personal, and instagram (received: ${platform}).`
+    );
+  }
   requireDryRunOrConfirmation(input, "reply_to_comment");
 
   if (input.dryRun) {
     return {
       ok: true,
       dryRun: true,
-      platform: "threads" as const,
+      platform,
       wouldReplyTo: input.platformPostId,
       preview: {
         text: input.text,
@@ -870,13 +978,106 @@ export async function replyToCommentTool(context: ToolContext, input: ReplyToCom
     };
   }
 
+  if (platform === "linkedin_personal") {
+    if (input.mediaUrls && input.mediaUrls.length > 0) {
+      throw new ToolSafetyError(
+        "VALIDATION_FAILED",
+        "LinkedIn comments via self-serve Share on LinkedIn support text only (no mediaUrls)."
+      );
+    }
+
+    const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+      context,
+      "linkedin_personal",
+      input.connectedAccountId
+    );
+    const userId = await requireUser(context);
+    const result = await getLinkedInAdapter().commentOnShare(token, {
+      shareUrn: input.platformPostId,
+      text: input.text,
+      actorPersonUrn: account.platformAccountId
+    });
+
+    if (!result.ok && result.errorCode === "AUTH_ERROR") {
+      await context.database.db
+        .update(connectedAccounts)
+        .set({ status: "reconnect_required", updatedAt: new Date().toISOString() })
+        .where(eq(connectedAccounts.id, account.id));
+    }
+
+    await context.database.db.insert(publishLogs).values({
+      id: randomUUID(),
+      userId,
+      platform: "linkedin_personal",
+      connectedAccountId: account.id,
+      requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+      responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+      status: result.ok ? "success" : "failed",
+      platformPostId: result.platformPostId ?? input.platformPostId,
+      errorCode: result.errorCode ?? null,
+      errorMessage: result.errorMessage ?? null
+    });
+
+    return {
+      ...result,
+      platform: "linkedin_personal" as const,
+      connectedAccountId: account.id,
+      tokenRefreshed: refreshed
+    };
+  }
+
+  if (platform === "instagram") {
+    if (input.mediaUrls && input.mediaUrls.length > 0) {
+      throw new ToolSafetyError(
+        "VALIDATION_FAILED",
+        "Instagram comment replies support text only (no mediaUrls)."
+      );
+    }
+
+    const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+      context,
+      "instagram",
+      input.connectedAccountId
+    );
+    const userId = await requireUser(context);
+    const result = await getInstagramAdapter().replyToComment(input.platformPostId, input.text, token);
+    await markReconnectIfAuthError(context, account.id, result);
+
+    const platformPostId =
+      result.ok && result.data && typeof result.data === "object" && "id" in result.data
+        ? String((result.data as { id?: string }).id ?? input.platformPostId)
+        : input.platformPostId;
+
+    await context.database.db.insert(publishLogs).values({
+      id: randomUUID(),
+      userId,
+      platform: "instagram",
+      connectedAccountId: account.id,
+      requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+      responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+      status: result.ok ? "success" : "failed",
+      platformPostId,
+      errorCode: result.errorCode ?? null,
+      errorMessage: result.errorMessage ?? null
+    });
+
+    return {
+      ...result,
+      platform: "instagram" as const,
+      platformPostId,
+      connectedAccountId: account.id,
+      tokenRefreshed: refreshed
+    };
+  }
+
   const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
-  const userId = await ensureLocalDefaultUser(context);
+  const userId = await requireUser(context);
   const result = await getThreadsAdapter().replyToPost(
     {
       replyToId: input.platformPostId,
       text: input.text,
-      mediaUrls: input.mediaUrls
+      mediaUrls: input.mediaUrls,
+      publishExtras: parseThreadsPublishExtras(input.options)
     },
     token,
     account.platformAccountId
@@ -910,15 +1111,83 @@ export async function replyToCommentTool(context: ToolContext, input: ReplyToCom
   };
 }
 
+export async function reactToPostTool(context: ToolContext, input: ReactToPostInput) {
+  const platform = input.platform ?? "linkedin_personal";
+  if (platform !== "linkedin_personal") {
+    throw new ToolSafetyError(
+      "PLATFORM_NOT_SUPPORTED",
+      `react_to_post currently supports linkedin_personal only (received: ${platform}).`
+    );
+  }
+  requireDryRunOrConfirmation(input, "react_to_post");
+
+  const reaction = input.reaction ?? "like";
+  if (reaction !== "like") {
+    throw new ToolSafetyError("VALIDATION_FAILED", "LinkedIn self-serve reactions support like only.");
+  }
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      platform: "linkedin_personal" as const,
+      wouldReact: {
+        platformPostId: input.platformPostId,
+        reaction
+      },
+      message: "Dry run only. No external platform API call was made."
+    };
+  }
+
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    "linkedin_personal",
+    input.connectedAccountId
+  );
+  const userId = await requireUser(context);
+  const result = await getLinkedInAdapter().likeShare(token, {
+    shareUrn: input.platformPostId,
+    actorPersonUrn: account.platformAccountId
+  });
+
+  if (!result.ok && result.errorCode === "AUTH_ERROR") {
+    await context.database.db
+      .update(connectedAccounts)
+      .set({ status: "reconnect_required", updatedAt: new Date().toISOString() })
+      .where(eq(connectedAccounts.id, account.id));
+  }
+
+  await context.database.db.insert(publishLogs).values({
+    id: randomUUID(),
+    userId,
+    platform: "linkedin_personal",
+    connectedAccountId: account.id,
+    requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+    responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+    status: result.ok ? "success" : "failed",
+    platformPostId: result.platformPostId ?? input.platformPostId,
+    errorCode: result.errorCode ?? null,
+    errorMessage: result.errorMessage ?? null
+  });
+
+  return {
+    ...result,
+    platform: "linkedin_personal" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed,
+    reaction
+  };
+}
+
 export async function hideCommentTool(context: ToolContext, input: HideCommentInput) {
-  assertThreadsPlatform(input.platform);
+  const platform = assertThreadsOrInstagram(input.platform);
   requireDryRunOrConfirmation(input, "hide_comment");
 
   if (input.dryRun) {
     return {
       ok: true,
       dryRun: true,
-      platform: "threads" as const,
+      platform,
       wouldHide: {
         replyId: input.replyId,
         hide: input.hide
@@ -927,9 +1196,216 @@ export async function hideCommentTool(context: ToolContext, input: HideCommentIn
     };
   }
 
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    platform,
+    input.connectedAccountId
+  );
+  const userId = await requireUser(context);
+  const result =
+    platform === "instagram"
+      ? await getInstagramAdapter().hideComment(input.replyId, input.hide, token)
+      : await getThreadsAdapter().hideReply(input.replyId, input.hide, token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  await context.database.db.insert(publishLogs).values({
+    id: randomUUID(),
+    userId,
+    platform,
+    connectedAccountId: account.id,
+    requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+    responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+    status: result.ok ? "success" : "failed",
+    platformPostId: input.replyId,
+    errorCode: result.errorCode ?? null,
+    errorMessage: result.errorMessage ?? null
+  });
+
+  return {
+    ...result,
+    platform,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function deletePostTool(context: ToolContext, input: DeletePostInput) {
+  const platform = assertThreadsOrInstagram(input.platform);
+  requireDryRunOrConfirmation(input, "delete_post");
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      platform,
+      wouldDelete: input.platformPostId,
+      message: "Dry run only. No external platform API call was made."
+    };
+  }
+
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    platform,
+    input.connectedAccountId
+  );
+  const userId = await requireUser(context);
+  const result =
+    platform === "instagram"
+      ? await getInstagramAdapter().deleteMedia(input.platformPostId, token)
+      : await getThreadsAdapter().deletePost(input.platformPostId, token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  await context.database.db.insert(publishLogs).values({
+    id: randomUUID(),
+    userId,
+    platform,
+    connectedAccountId: account.id,
+    requestPayloadRedacted: result.requestPayloadRedacted ?? null,
+    responsePayloadRedacted: result.responsePayloadRedacted ?? null,
+    status: result.ok ? "success" : "failed",
+    platformPostId: input.platformPostId,
+    errorCode: result.errorCode ?? null,
+    errorMessage: result.errorMessage ?? null
+  });
+
+  return {
+    ...result,
+    platform,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function getAnalyticsTool(context: ToolContext, input: GetAnalyticsInput) {
+  const platform = assertThreadsOrInstagram(input.platform);
+  const scope = input.scope ?? (input.platformPostId ? "post" : "profile");
+  if ((scope === "post" || scope === "both") && !input.platformPostId) {
+    throw new ToolSafetyError("PLATFORM_POST_ID_REQUIRED", "platformPostId is required for post analytics.");
+  }
+
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    platform,
+    input.connectedAccountId
+  );
+  const response: Record<string, unknown> = {
+    ok: true,
+    platform,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed,
+    scope
+  };
+
+  if (scope === "post" || scope === "both") {
+    const postInsights =
+      platform === "instagram"
+        ? await getInstagramAdapter().getMediaInsights(input.platformPostId!, token, input.metrics)
+        : await getThreadsAdapter().getMediaInsights(input.platformPostId!, token, input.metrics);
+    await markReconnectIfAuthError(context, account.id, postInsights);
+    response.post = postInsights;
+    if (!postInsights.ok) {
+      response.ok = false;
+    }
+  }
+
+  if (scope === "profile" || scope === "both") {
+    const profileInsights =
+      platform === "instagram"
+        ? await getInstagramAdapter().getAccountInsights(
+            account.platformAccountId,
+            token,
+            input.metrics
+          )
+        : await getThreadsAdapter().getUserInsights(token, input.metrics);
+    await markReconnectIfAuthError(context, account.id, profileInsights);
+    response.profile = profileInsights;
+    if (!profileInsights.ok) {
+      response.ok = false;
+    }
+  }
+
+  return response;
+}
+
+export async function getPlatformLimitsTool(context: ToolContext, input: GetPlatformLimitsInput) {
+  const platform = assertThreadsOrInstagram(input.platform);
+  const { account, token, refreshed } = await resolvePlatformAccountAndToken(
+    context,
+    platform,
+    input.connectedAccountId
+  );
+  const result =
+    platform === "instagram"
+      ? await getInstagramAdapter().getPublishingLimit(account.platformAccountId, token)
+      : await getThreadsAdapter().getPublishingLimit(token);
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function listMentionsTool(context: ToolContext, input: ListMentionsInput) {
+  assertThreadsPlatform(input.platform);
   const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
-  const userId = await ensureLocalDefaultUser(context);
-  const result = await getThreadsAdapter().hideReply(input.replyId, input.hide, token);
+  const result = await getThreadsAdapter().listMentions(token, { limit: input.limit });
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function fetchPendingRepliesTool(
+  context: ToolContext,
+  input: FetchPendingRepliesInput
+) {
+  assertThreadsPlatform(input.platform);
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const result = await getThreadsAdapter().listPendingReplies(input.platformPostId, token, {
+    approvalStatus: input.approvalStatus,
+    reverse: input.reverse
+  });
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function moderateReplyTool(context: ToolContext, input: ModerateReplyInput) {
+  assertThreadsPlatform(input.platform);
+  requireDryRunOrConfirmation(input, "moderate_reply");
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      platform: "threads" as const,
+      wouldModerate: {
+        replyId: input.replyId,
+        action: input.action
+      },
+      message: "Dry run only. No external platform API call was made."
+    };
+  }
+
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const userId = await requireUser(context);
+  const result = await getThreadsAdapter().managePendingReply(
+    input.replyId,
+    input.action === "approve",
+    token
+  );
   await markReconnectIfAuthError(context, account.id, result);
 
   await context.database.db.insert(publishLogs).values({
@@ -949,91 +1425,18 @@ export async function hideCommentTool(context: ToolContext, input: HideCommentIn
     ...result,
     platform: "threads" as const,
     connectedAccountId: account.id,
-    tokenRefreshed: refreshed
-  };
-}
-
-export async function deletePostTool(context: ToolContext, input: DeletePostInput) {
-  assertThreadsPlatform(input.platform);
-  requireDryRunOrConfirmation(input, "delete_post");
-
-  if (input.dryRun) {
-    return {
-      ok: true,
-      dryRun: true,
-      platform: "threads" as const,
-      wouldDelete: input.platformPostId,
-      message: "Dry run only. No external platform API call was made."
-    };
-  }
-
-  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
-  const userId = await ensureLocalDefaultUser(context);
-  const result = await getThreadsAdapter().deletePost(input.platformPostId, token);
-  await markReconnectIfAuthError(context, account.id, result);
-
-  await context.database.db.insert(publishLogs).values({
-    id: randomUUID(),
-    userId,
-    platform: "threads",
-    connectedAccountId: account.id,
-    requestPayloadRedacted: result.requestPayloadRedacted ?? null,
-    responsePayloadRedacted: result.responsePayloadRedacted ?? null,
-    status: result.ok ? "success" : "failed",
-    platformPostId: input.platformPostId,
-    errorCode: result.errorCode ?? null,
-    errorMessage: result.errorMessage ?? null
-  });
-
-  return {
-    ...result,
-    platform: "threads" as const,
-    connectedAccountId: account.id,
-    tokenRefreshed: refreshed
-  };
-}
-
-export async function getAnalyticsTool(context: ToolContext, input: GetAnalyticsInput) {
-  assertThreadsPlatform(input.platform);
-  const scope = input.scope ?? (input.platformPostId ? "post" : "profile");
-  if ((scope === "post" || scope === "both") && !input.platformPostId) {
-    throw new ToolSafetyError("PLATFORM_POST_ID_REQUIRED", "platformPostId is required for post analytics.");
-  }
-
-  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
-  const response: Record<string, unknown> = {
-    ok: true,
-    platform: "threads",
-    connectedAccountId: account.id,
     tokenRefreshed: refreshed,
-    scope
+    action: input.action
   };
-
-  if (scope === "post" || scope === "both") {
-    const postInsights = await getThreadsAdapter().getMediaInsights(input.platformPostId!, token, input.metrics);
-    await markReconnectIfAuthError(context, account.id, postInsights);
-    response.post = postInsights;
-    if (!postInsights.ok) {
-      response.ok = false;
-    }
-  }
-
-  if (scope === "profile" || scope === "both") {
-    const profileInsights = await getThreadsAdapter().getUserInsights(token, input.metrics);
-    await markReconnectIfAuthError(context, account.id, profileInsights);
-    response.profile = profileInsights;
-    if (!profileInsights.ok) {
-      response.ok = false;
-    }
-  }
-
-  return response;
 }
 
-export async function getPlatformLimitsTool(context: ToolContext, input: GetPlatformLimitsInput) {
+export async function lookupThreadsProfileTool(
+  context: ToolContext,
+  input: LookupThreadsProfileInput
+) {
   assertThreadsPlatform(input.platform);
   const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
-  const result = await getThreadsAdapter().getPublishingLimit(token);
+  const result = await getThreadsAdapter().lookupProfile(input.username, token);
   await markReconnectIfAuthError(context, account.id, result);
 
   return {
@@ -1041,25 +1444,123 @@ export async function getPlatformLimitsTool(context: ToolContext, input: GetPlat
     platform: "threads" as const,
     connectedAccountId: account.id,
     tokenRefreshed: refreshed
+  };
+}
+
+export async function listPublicProfilePostsTool(
+  context: ToolContext,
+  input: ListPublicProfilePostsInput
+) {
+  assertThreadsPlatform(input.platform);
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const result = await getThreadsAdapter().listProfilePosts(input.username, token, { limit: input.limit });
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function searchThreadsTool(context: ToolContext, input: SearchThreadsInput) {
+  assertThreadsPlatform(input.platform);
+  const { account, token, refreshed } = await resolveThreadsAccountAndToken(context, input.connectedAccountId);
+  const result = await getThreadsAdapter().searchThreads(token, {
+    q: input.q,
+    searchMode: input.searchMode,
+    authorUsername: input.authorUsername,
+    limit: input.limit
+  });
+  await markReconnectIfAuthError(context, account.id, result);
+
+  return {
+    ...result,
+    platform: "threads" as const,
+    connectedAccountId: account.id,
+    tokenRefreshed: refreshed
+  };
+}
+
+export async function embedThreadsPostTool(_context: ToolContext, input: EmbedThreadsPostInput) {
+  assertThreadsPlatform(input.platform);
+  const result = await getThreadsAdapter().getOEmbed(input.postUrl);
+  return {
+    ...result,
+    platform: "threads" as const
+  };
+}
+
+export async function buildThreadsComposeIntentTool(
+  _context: ToolContext,
+  input: BuildThreadsComposeIntentInput
+) {
+  assertThreadsPlatform(input.platform);
+  const result = getThreadsAdapter().buildComposeIntentUrl({
+    text: input.text,
+    topicTag: input.topicTag,
+    replyControl: input.replyControl,
+    replyToUrl: input.replyToUrl
+  });
+  return {
+    ok: true,
+    platform: "threads" as const,
+    ...result
   };
 }
 
 function assertThreadsPlatform(platform?: string): void {
   if (platform && platform !== "threads") {
+    if (platform === "linkedin_personal") {
+      throw new ToolSafetyError(
+        "PLATFORM_NOT_SUPPORTED",
+        "This tool is not available on LinkedIn self-serve (requires restricted or Community Management APIs). Use publish_now, schedule_post, reply_to_comment, or react_to_post instead."
+      );
+    }
+    if (platform === "instagram") {
+      throw new ToolSafetyError(
+        "PLATFORM_NOT_SUPPORTED",
+        "This Threads-only tool does not support Instagram. Use list_posts, get_post, fetch_comments, reply_to_comment, hide_comment, delete_post, get_analytics, or get_platform_limits with platform: \"instagram\"."
+      );
+    }
     throw new ToolSafetyError(
       "PLATFORM_NOT_SUPPORTED",
-      `Management tools currently support Threads only (received: ${platform}).`
+      `This management tool currently supports Threads only (received: ${platform}).`
     );
   }
 }
 
-async function resolveThreadsAccountAndToken(context: ToolContext, connectedAccountId?: string) {
-  const accountMap = await resolveAccountsForPlatforms(context, ["threads"], connectedAccountId);
-  const accountRef = accountMap.get("threads");
+function assertThreadsOrInstagram(platform?: string): "threads" | "instagram" {
+  const resolved = platform ?? "threads";
+  if (resolved === "threads" || resolved === "instagram") {
+    return resolved;
+  }
+  if (resolved === "linkedin_personal") {
+    throw new ToolSafetyError(
+      "PLATFORM_NOT_SUPPORTED",
+      "This tool is not available on LinkedIn self-serve (requires restricted or Community Management APIs)."
+    );
+  }
+  throw new ToolSafetyError(
+    "PLATFORM_NOT_SUPPORTED",
+    `This management tool supports threads and instagram only (received: ${resolved}).`
+  );
+}
+
+async function resolvePlatformAccountAndToken(
+  context: ToolContext,
+  platform: "threads" | "linkedin_personal" | "instagram",
+  connectedAccountId?: string
+) {
+  const accountMap = await resolveAccountsForPlatforms(context, [platform], connectedAccountId);
+  const accountRef = accountMap.get(platform);
   if (!accountRef) {
-    throw new ToolSafetyError("ACCOUNT_REQUIRED", "No active connected Threads account was found.", {
-      connectedAccountId: connectedAccountId ?? null
-    });
+    throw new ToolSafetyError(
+      "ACCOUNT_REQUIRED",
+      `No active connected ${platform} account was found.`,
+      { connectedAccountId: connectedAccountId ?? null }
+    );
   }
 
   const [account] = await context.database.db
@@ -1069,13 +1570,15 @@ async function resolveThreadsAccountAndToken(context: ToolContext, connectedAcco
     .limit(1);
 
   if (!account) {
-    throw new ToolSafetyError("ACCOUNT_REQUIRED", "No active connected Threads account was found.", {
-      connectedAccountId: connectedAccountId ?? null
-    });
+    throw new ToolSafetyError(
+      "ACCOUNT_REQUIRED",
+      `No active connected ${platform} account was found.`,
+      { connectedAccountId: connectedAccountId ?? null }
+    );
   }
 
   try {
-    const resolved = await getValidTokenForPlatform(context.database, "threads", account);
+    const resolved = await getValidTokenForPlatform(context.database, platform, account);
     return { account, token: resolved.token, refreshed: resolved.refreshed };
   } catch (error) {
     if (isTokenResolutionError(error)) {
@@ -1083,6 +1586,10 @@ async function resolveThreadsAccountAndToken(context: ToolContext, connectedAcco
     }
     throw error;
   }
+}
+
+async function resolveThreadsAccountAndToken(context: ToolContext, connectedAccountId?: string) {
+  return resolvePlatformAccountAndToken(context, "threads", connectedAccountId);
 }
 
 async function markReconnectIfAuthError(
@@ -1106,7 +1613,9 @@ async function resolveMediaUrls(context: ToolContext, input: UnifiedPostInput): 
     const assets = await context.database.db
       .select()
       .from(mediaAssets)
-      .where(inArray(mediaAssets.id, input.mediaAssetIds));
+      .where(
+        and(inArray(mediaAssets.id, input.mediaAssetIds), eq(mediaAssets.userId, context.userId))
+      );
 
     for (const assetId of input.mediaAssetIds) {
       const asset = assets.find((row) => row.id === assetId);
@@ -1190,7 +1699,9 @@ async function getScheduledRowsForPost(context: ToolContext, postId: string) {
     const variantScheduled = await context.database.db
       .select()
       .from(scheduledPosts)
-      .where(eq(scheduledPosts.postVariantId, variant.id));
+      .where(
+        and(eq(scheduledPosts.postVariantId, variant.id), eq(scheduledPosts.userId, context.userId))
+      );
     rows.push(...variantScheduled);
   }
 

@@ -10,6 +10,7 @@ export interface CreateOAuthSessionInput {
   provider: string;
   platform: string;
   redirectUri: string;
+  userId: string;
   ttlMs?: number;
   metadata?: Record<string, unknown>;
 }
@@ -25,6 +26,7 @@ export interface OAuthSessionService {
     pkceChallenge: string;
     redirectUri: string;
     expiresAt: string;
+    userId: string;
   }>;
   consume(input: { provider: string; state: string }): Promise<{
     id: string;
@@ -32,6 +34,7 @@ export interface OAuthSessionService {
     platform: string;
     pkceVerifier: string | null;
     redirectUri: string;
+    userId: string;
   }>;
   expireSession(id: string): Promise<void>;
 }
@@ -40,6 +43,10 @@ export function createOAuthSessionService(database: SocialMcpDatabase): OAuthSes
   return {
     async create(input) {
       const redirectUri = validateRedirectUri(input.provider, input.redirectUri);
+      const userId = input.userId?.trim();
+      if (!userId) {
+        throw new OAuthError("OAUTH_USER_REQUIRED", "OAuth session requires a userId.");
+      }
       const state = generateOAuthState();
       const stateHash = hashOAuthState(state);
       const pkce = createPkcePair();
@@ -48,6 +55,7 @@ export function createOAuthSessionService(database: SocialMcpDatabase): OAuthSes
 
       await database.db.insert(oauthSessions).values({
         id,
+        userId,
         provider: input.provider,
         platform: input.platform,
         stateHash,
@@ -67,7 +75,8 @@ export function createOAuthSessionService(database: SocialMcpDatabase): OAuthSes
         pkceVerifier: pkce.verifier,
         pkceChallenge: pkce.challenge,
         redirectUri,
-        expiresAt
+        expiresAt,
+        userId
       };
     },
 
@@ -99,6 +108,10 @@ export function createOAuthSessionService(database: SocialMcpDatabase): OAuthSes
         throw new OAuthError("OAUTH_SESSION_NOT_FOUND", "OAuth session state is invalid.");
       }
 
+      if (!session.userId) {
+        throw new OAuthError("OAUTH_SESSION_UNBOUND", "OAuth session is missing a userId.");
+      }
+
       await database.db.update(oauthSessions).set({ status: "consumed" }).where(eq(oauthSessions.id, session.id));
 
       return {
@@ -106,7 +119,8 @@ export function createOAuthSessionService(database: SocialMcpDatabase): OAuthSes
         provider: session.provider,
         platform: session.platform,
         pkceVerifier: session.pkceVerifier,
-        redirectUri: session.redirectUri
+        redirectUri: session.redirectUri,
+        userId: session.userId
       };
     },
 

@@ -7,6 +7,7 @@ import {
   fingerprintSecret,
   loadEncryptionKey,
   redactSecrets,
+  safeEqual,
   validateEncryptionKey
 } from "./index.js";
 
@@ -121,6 +122,17 @@ describe("fingerprintSecret", () => {
 
     expect(fingerprint).toMatch(/^[a-f0-9]{8}$/);
     expect(fingerprint).not.toContain("super-secret-token");
+  });
+});
+
+describe("safeEqual", () => {
+  it("returns true for identical strings", () => {
+    expect(safeEqual("webhook-verify-token", "webhook-verify-token")).toBe(true);
+  });
+
+  it("returns false for different strings or lengths", () => {
+    expect(safeEqual("webhook-verify-token", "webhook-verify-tokem")).toBe(false);
+    expect(safeEqual("short", "longer-value")).toBe(false);
   });
 });
 
