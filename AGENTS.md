@@ -41,11 +41,14 @@ Instagram Graph version: `INSTAGRAM_GRAPH_API_VERSION` (default `v21.0`).
 
 ## Context files
 
-- Product scope: `docs/scope/scope.md`
+- MCP execution scope (this repo only): `docs/scope/scope.md`
+- Historical product vision (SaaS moved to a private repo): `docs/MASTER_PLAN.md`
 - Platform capabilities: `docs/platform-capabilities.md`
 - Instagram setup: `docs/platform-setup/instagram.md`
 - Multi tenant identity: `docs/specs/0005-multi-tenant-identity.md`
 - Specs: `docs/specs/`
+
+Hosted SaaS (login, orchestration, UI, channels, product Postgres) is out of this monorepo. Callers use JWT `userId` against this MCP layer.
 
 ## Agent skills
 

@@ -23,6 +23,7 @@ export const unifiedPostInputSchema = z.object({
   contentType: contentTypeSchema.optional(),
   dryRun: z.boolean().optional(),
   confirm: z.boolean().optional(),
+  idempotencyKey: z.string().trim().min(16).max(160).optional(),
   connectedAccountId: z.string().trim().min(1).optional(),
   connectedAccountIds: z.record(z.string().trim().min(1)).optional(),
   options: z.record(z.unknown()).optional()

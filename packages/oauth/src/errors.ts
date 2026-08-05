@@ -11,6 +11,7 @@ export type OAuthErrorCode =
   | "OAUTH_REDIRECT_URI_INVALID"
   | "OAUTH_TOKEN_EXCHANGE_FAILED"
   | "OAUTH_INSTAGRAM_ACCOUNT_NOT_FOUND"
+  | "OAUTH_ACCOUNT_OWNED_BY_ANOTHER_USER"
   | "USER_DISABLED";
 
 export class OAuthError extends Error {
@@ -23,4 +24,3 @@ export class OAuthError extends Error {
     this.name = "OAuthError";
   }
 }
-
