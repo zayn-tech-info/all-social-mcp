@@ -4,10 +4,48 @@ import { exchangeOAuthCodeForShortLivedToken, exchangeShortLivedForLongLivedToke
 import { loadEncryptionKey, encryptSecret } from "@socialmcp/crypto";
 import { connectedAccounts, users, type SocialMcpDatabase } from "@socialmcp/database";
 import { eq } from "drizzle-orm";
+import { upsertOAuthConnectedAccount } from "./connected-account-oauth.js";
+
+export function productOAuthReturnUrl(input: {
+  platform: string;
+  result: "connected" | "error";
+  code?: string;
+}): string | null {
+  const configured = process.env.PRODUCT_OAUTH_RETURN_URL?.trim();
+  if (!configured) return null;
+
+  try {
+    const url = new URL(configured);
+    const localHttp =
+      url.protocol === "http:" &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1");
+    if (
+      (url.protocol !== "https:" && !localHttp) ||
+      url.username ||
+      url.password
+    ) {
+      throw new Error("Unsafe product return URL");
+    }
+    url.searchParams.set("platform", input.platform);
+    url.searchParams.set("result", input.result);
+    if (input.code) url.searchParams.set("code", input.code);
+    return url.toString();
+  } catch {
+    console.error("[socialmcp:api] PRODUCT_OAUTH_RETURN_URL is invalid");
+    return null;
+  }
+}
+
+function callbackPlatform(provider: string): string {
+  if (provider === "meta" || provider === "threads") return "threads";
+  if (provider === "linkedin") return "linkedin_personal";
+  return provider;
+}
 
 export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
   app.get("/oauth/:provider/callback", async (c) => {
     const provider = c.req.param("provider");
+    let platform = callbackPlatform(provider);
 
     try {
       // 1. Consume session and validate OAuth callback parameters
@@ -25,7 +63,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
 
       // 2. Meta OAuth callback path maps to the Threads platform connector
       if (provider === "meta" || provider === "threads") {
-        const platform = "threads";
+        platform = "threads";
         const { code, redirectUri } = result;
 
         if (!code) {
@@ -110,9 +148,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         const expiresAt = new Date(Date.now() + longLived.expires_in * 1000).toISOString();
         const accountId = `acct_${platform}_${threadsUserId}`;
 
-        await database.db
-          .insert(connectedAccounts)
-          .values({
+        await upsertOAuthConnectedAccount(database, {
             id: accountId,
             userId: ownerUserId,
             platform,
@@ -130,38 +166,36 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
               oauthUserId: shortLived.user_id ?? null,
               tokenIssuedAt: new Date().toISOString()
             })
-          })
-          .onConflictDoUpdate({
-            target: [connectedAccounts.platform, connectedAccounts.platformAccountId],
-            set: {
-              platformUsername,
-              displayName: displayName ?? `Threads User ${threadsUserId}`,
-              scopes: THREADS_OAUTH_SCOPE_STRING,
-              accessTokenEncrypted,
-              expiresAt,
-              status: "active",
-              updatedAt: new Date().toISOString(),
-              metadataJson: JSON.stringify({
-                scaffoldOnly: false,
-                oauthUserId: shortLived.user_id ?? null,
-                tokenIssuedAt: new Date().toISOString()
-              })
-            }
+          }, {
+            platformUsername,
+            displayName: displayName ?? `Threads User ${threadsUserId}`,
+            scopes: THREADS_OAUTH_SCOPE_STRING,
+            accessTokenEncrypted,
+            expiresAt,
+            status: "active",
+            updatedAt: new Date().toISOString(),
+            metadataJson: JSON.stringify({
+              scaffoldOnly: false,
+              oauthUserId: shortLived.user_id ?? null,
+              tokenIssuedAt: new Date().toISOString()
+            })
           });
 
-        return c.json({
+        const response = {
           status: "connected",
           provider,
           platform,
           accountId,
           platformAccountId: threadsUserId,
           username: platformUsername
-        });
+        };
+        const returnUrl = productOAuthReturnUrl({ platform, result: "connected" });
+        return returnUrl ? c.redirect(returnUrl, 302) : c.json(response);
       }
 
       // 3. LinkedIn Personal OAuth callback
       if (provider === "linkedin") {
-        const platform = "linkedin_personal";
+        platform = "linkedin_personal";
         const { code, redirectUri } = result;
 
         if (!code) {
@@ -222,9 +256,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
               : null
         };
 
-        await database.db
-          .insert(connectedAccounts)
-          .values({
+        await upsertOAuthConnectedAccount(database, {
             id: accountId,
             userId: ownerUserId,
             platform,
@@ -238,34 +270,32 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
             expiresAt,
             status: "active",
             metadataJson: JSON.stringify(metadata)
-          })
-          .onConflictDoUpdate({
-            target: [connectedAccounts.platform, connectedAccounts.platformAccountId],
-            set: {
-              platformUsername,
-              displayName,
-              scopes: LINKEDIN_OAUTH_SCOPE_STRING,
-              accessTokenEncrypted,
-              refreshTokenEncrypted,
-              expiresAt,
-              status: "active",
-              updatedAt: nowIso,
-              metadataJson: JSON.stringify(metadata)
-            }
+          }, {
+            platformUsername,
+            displayName,
+            scopes: LINKEDIN_OAUTH_SCOPE_STRING,
+            accessTokenEncrypted,
+            refreshTokenEncrypted,
+            expiresAt,
+            status: "active",
+            updatedAt: nowIso,
+            metadataJson: JSON.stringify(metadata)
           });
 
-        return c.json({
+        const response = {
           status: "connected",
           provider,
           platform,
           accountId,
           platformAccountId: userInfo.sub,
           username: platformUsername
-        });
+        };
+        const returnUrl = productOAuthReturnUrl({ platform, result: "connected" });
+        return returnUrl ? c.redirect(returnUrl, 302) : c.json(response);
       }
 
       if (provider === "instagram") {
-        const platform = "instagram";
+        platform = "instagram";
         const { code, redirectUri } = result;
 
         if (!code) {
@@ -332,9 +362,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           connectWarning
         };
 
-        await database.db
-          .insert(connectedAccounts)
-          .values({
+        await upsertOAuthConnectedAccount(database, {
             id: accountId,
             userId: ownerUserId,
             platform,
@@ -348,22 +376,18 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
             expiresAt,
             status: "active",
             metadataJson: JSON.stringify(metadata)
-          })
-          .onConflictDoUpdate({
-            target: [connectedAccounts.platform, connectedAccounts.platformAccountId],
-            set: {
-              platformUsername: selected.username,
-              displayName,
-              scopes: INSTAGRAM_OAUTH_SCOPE_STRING,
-              accessTokenEncrypted,
-              expiresAt,
-              status: "active",
-              updatedAt: new Date().toISOString(),
-              metadataJson: JSON.stringify(metadata)
-            }
+          }, {
+            platformUsername: selected.username,
+            displayName,
+            scopes: INSTAGRAM_OAUTH_SCOPE_STRING,
+            accessTokenEncrypted,
+            expiresAt,
+            status: "active",
+            updatedAt: new Date().toISOString(),
+            metadataJson: JSON.stringify(metadata)
           });
 
-        return c.json({
+        const response = {
           status: "connected",
           provider,
           platform,
@@ -371,16 +395,26 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           platformAccountId: selected.igUserId,
           username: selected.username,
           connectWarning
-        });
+        };
+        const returnUrl = productOAuthReturnUrl({ platform, result: "connected" });
+        return returnUrl ? c.redirect(returnUrl, 302) : c.json(response);
       }
 
       // 4. Fallback mock behaviour for other providers (tiktok, etc.)
-      return c.json({
+      const response = {
         ...result,
         scaffoldOnly: true
-      });
+      };
+      const returnUrl = productOAuthReturnUrl({ platform, result: "connected" });
+      return returnUrl ? c.redirect(returnUrl, 302) : c.json(response);
     } catch (error) {
       if (error instanceof InstagramOAuthError) {
+        const returnUrl = productOAuthReturnUrl({
+          platform,
+          result: "error",
+          code: "OAUTH_INSTAGRAM_ACCOUNT_NOT_FOUND"
+        });
+        if (returnUrl) return c.redirect(returnUrl, 302);
         return c.json(
           {
             error: "OAUTH_INSTAGRAM_ACCOUNT_NOT_FOUND",
@@ -394,6 +428,12 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         const status: 400 | 409 | 410 =
           error.status === 409 ? 409 : error.status === 410 ? 410 : 400;
 
+        const returnUrl = productOAuthReturnUrl({
+          platform,
+          result: "error",
+          code: error.code
+        });
+        if (returnUrl) return c.redirect(returnUrl, 302);
         return c.json(
           {
             error: error.code,
@@ -403,6 +443,12 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         );
       }
 
+      const returnUrl = productOAuthReturnUrl({
+        platform,
+        result: "error",
+        code: "OAUTH_CALLBACK_FAILED"
+      });
+      if (returnUrl) return c.redirect(returnUrl, 302);
       return c.json(
         {
           error: "OAUTH_CALLBACK_FAILED",

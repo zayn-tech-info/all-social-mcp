@@ -157,13 +157,21 @@ export const publishLogs = sqliteTable(
     platformPostId: text("platform_post_id"),
     errorCode: text("error_code"),
     errorMessage: text("error_message"),
+    idempotencyKey: text("idempotency_key"),
+    executionState: text("execution_state"),
+    safeResultJson: text("safe_result_json"),
+    completedAt: text("completed_at"),
+    updatedAt: text("updated_at"),
     costEstimateJson: text("cost_estimate_json"),
     createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`)
   },
   (table) => [
     index("publish_logs_user_idx").on(table.userId),
     index("publish_logs_platform_post_idx").on(table.platform, table.platformPostId),
-    index("publish_logs_status_idx").on(table.status)
+    index("publish_logs_status_idx").on(table.status),
+    uniqueIndex("publish_logs_user_idempotency_unique")
+      .on(table.userId, table.idempotencyKey)
+      .where(sql`${table.idempotencyKey} is not null`)
   ]
 );
 

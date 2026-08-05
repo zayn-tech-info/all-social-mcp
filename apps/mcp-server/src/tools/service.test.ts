@@ -37,6 +37,7 @@ beforeEach(() => {
 
 afterEach(() => {
   context.close();
+  delete process.env.PUBLISH_IDEMPOTENCY_STALE_MS;
   vi.restoreAllMocks();
 });
 
@@ -317,9 +318,24 @@ describe("MCP tool service", () => {
       publishNowTool(context, {
         platforms: ["threads"],
         text: "Do not publish yet",
+        idempotencyKey: "pub_test_threads_missing_account_0001",
         confirm: true
       })
     ).rejects.toMatchObject({ code: "ACCOUNT_REQUIRED" });
+  });
+
+  it("publish_now requires an idempotency key before a live provider call", async () => {
+    await seedConnectedAccount("threads", { withRealEncryptedToken: true });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+
+    await expect(
+      publishNowTool(context, {
+        platforms: ["threads"],
+        text: "No key",
+        confirm: true
+      })
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_KEY_REQUIRED" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("publish_now publishes to Threads with mocked API", async () => {
@@ -345,6 +361,7 @@ describe("MCP tool service", () => {
     const result = await publishNowTool(context, {
       platforms: ["threads"],
       text: "Live mocked publish",
+      idempotencyKey: "pub_test_threads_live_0001",
       confirm: true
     });
 
@@ -353,6 +370,46 @@ describe("MCP tool service", () => {
       ok: true,
       platformPostId: "post_live_1"
     });
+    const callsAfterPublish = vi.mocked(globalThis.fetch).mock.calls.length;
+    await context.database.db.delete(connectedAccounts);
+    const replay = await publishNowTool(context, {
+      platforms: ["threads"],
+      text: "This changed text must not execute",
+      idempotencyKey: "pub_test_threads_live_0001",
+      confirm: true
+    });
+    expect(replay).toMatchObject({
+      ok: true,
+      replayed: true,
+      state: "succeeded",
+      platformPostId: "post_live_1"
+    });
+    expect(vi.mocked(globalThis.fetch).mock.calls).toHaveLength(callsAfterPublish);
+    expect(await context.database.db.select().from(publishLogs)).toHaveLength(1);
+  });
+
+  it("publish_now replays an active reservation without a provider call", async () => {
+    const accountId = await seedConnectedAccount("threads", { withRealEncryptedToken: true });
+    const userId = await ensureLocalDefaultUser(context);
+    await context.database.db.insert(publishLogs).values({
+      id: randomUUID(),
+      userId,
+      platform: "threads",
+      connectedAccountId: accountId,
+      status: "active",
+      executionState: "publishing",
+      idempotencyKey: "pub_test_threads_active_0001"
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    const result = await publishNowTool(context, {
+      platforms: ["threads"],
+      text: "Do not repeat",
+      connectedAccountId: accountId,
+      idempotencyKey: "pub_test_threads_active_0001",
+      confirm: true
+    });
+    expect(result).toMatchObject({ ok: false, replayed: true, state: "publishing" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("validate_post accepts LinkedIn text and HTTPS image with caption", async () => {
@@ -424,6 +481,7 @@ describe("MCP tool service", () => {
       platforms: ["instagram"],
       text: "Live mocked Instagram publish",
       options: { mediaUrls: ["https://example.com/photo.jpg"] },
+      idempotencyKey: "pub_test_instagram_live_0001",
       confirm: true
     });
 
@@ -475,6 +533,7 @@ describe("MCP tool service", () => {
     const result = await publishNowTool(context, {
       platforms: ["linkedin_personal"],
       text: "Live LinkedIn mocked publish",
+      idempotencyKey: "pub_test_linkedin_live_0001",
       confirm: true
     });
 
@@ -1096,7 +1155,8 @@ const migrationFiles = [
   "../../../../packages/database/drizzle/0001_past_meggan.sql",
   "../../../../packages/database/drizzle/0002_scheduled_original_publish.sql",
   "../../../../packages/database/drizzle/0003_crazy_caretaker.sql",
-  "../../../../packages/database/drizzle/0004_multi_tenant_identity.sql"
+  "../../../../packages/database/drizzle/0004_multi_tenant_identity.sql",
+  "../../../../packages/database/drizzle/0005_even_hellion.sql"
 ] as const;
 
 function applyMigrationFiles(sqlite: { exec: (sql: string) => void }, files: readonly string[]): void {

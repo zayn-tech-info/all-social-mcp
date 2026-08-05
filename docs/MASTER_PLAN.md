@@ -1,5 +1,7 @@
 # SocialMCP SaaS — Master Plan
 
+> **Status (2026-07-17):** Historical product vision. The hosted SaaS (orchestration, UI, channels, product Postgres, billing, memory) now lives in a **separate private repository**. This monorepo is the **SocialMCP execution layer** only (MCP tools, adapters, OAuth, worker) and is what we plan to open source later. For active MCP work, use `docs/scope/scope.md`. For active SaaS work, use the product repo’s `docs/scope/scope.md`.
+
 ## 1. Product Definition
 
 An AI agent that acts as an autonomous social media manager for non-technical
@@ -8,10 +10,11 @@ files. They talk to the agent in plain language; the agent produces content,
 schedules it, publishes it, and manages replies/comments/mentions on their
 behalf, learning and correcting itself from user feedback over time.
 
-The existing SocialMCP MCP server (Threads full ops, LinkedIn publish-only)
-is the execution layer this product is built on top of. This plan covers
-everything above that layer: the SaaS product, multi-tenant support, the
-onboarding agent, orchestration, memory, and the GUI.
+The SocialMCP MCP server (Threads, LinkedIn Personal, Instagram) is the
+execution layer the private SaaS product calls. Sections below originally
+described everything above that layer: SaaS product, onboarding agent,
+orchestration, memory, and GUI. That build continues in the private product
+repo, not here.
 
 ### What this product is not (v1 scope guard)
 

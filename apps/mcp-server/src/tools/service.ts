@@ -543,21 +543,103 @@ export async function schedulePostTool(context: ToolContext, input: SchedulePost
   };
 }
 
-export async function publishNowTool(context: ToolContext, input: UnifiedPostInput) {
+type SafePublishResult = {
+  ok: boolean;
+  replayed?: boolean;
+  state?: "publishing" | "succeeded" | "failed" | "unknown";
+  dryRun?: boolean;
+  wouldPublishTo?: Platform[];
+  preview?: ReturnType<typeof buildPublishPreview>;
+  message?: string;
+  platformPostId?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  results?: Record<string, unknown>;
+};
+
+function idempotencyStaleMs(): number {
+  const value = Number(process.env.PUBLISH_IDEMPOTENCY_STALE_MS ?? "180000");
+  return Number.isFinite(value) && value > 0 ? value : 180000;
+}
+
+function sqliteTime(value: string): number {
+  return Date.parse(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
+}
+
+async function replayPublishReservation(
+  context: ToolContext,
+  userId: string,
+  idempotencyKey: string
+): Promise<SafePublishResult | null> {
+  const [row] = await context.database.db
+    .select()
+    .from(publishLogs)
+    .where(and(eq(publishLogs.userId, userId), eq(publishLogs.idempotencyKey, idempotencyKey)))
+    .limit(1);
+  if (!row) return null;
+  if (row.executionState === "publishing") {
+    if (Date.now() - sqliteTime(row.createdAt) >= idempotencyStaleMs()) {
+      const safe: SafePublishResult = {
+        ok: false,
+        replayed: true,
+        state: "unknown",
+        errorCode: "PUBLISH_STATUS_UNKNOWN",
+        errorMessage: "The reserved publish has not reached a terminal state."
+      };
+      await context.database.db
+        .update(publishLogs)
+        .set({
+          status: "unknown",
+          executionState: "unknown",
+          safeResultJson: JSON.stringify({ ...safe, replayed: false }),
+          errorCode: safe.errorCode,
+          errorMessage: safe.errorMessage,
+          completedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        })
+        .where(eq(publishLogs.id, row.id));
+      return safe;
+    }
+    return { ok: false, replayed: true, state: "publishing" };
+  }
+  if (row.safeResultJson) {
+    try {
+      return { ...(JSON.parse(row.safeResultJson) as SafePublishResult), replayed: true };
+    } catch {
+      return {
+        ok: row.executionState === "succeeded",
+        replayed: true,
+        state: (row.executionState as SafePublishResult["state"]) ?? "unknown",
+        platformPostId: row.platformPostId ?? undefined,
+        errorCode: row.errorCode ?? undefined,
+        errorMessage: row.errorMessage ?? undefined
+      };
+    }
+  }
+  return {
+    ok: row.executionState === "succeeded",
+    replayed: true,
+    state: (row.executionState as SafePublishResult["state"]) ?? "unknown"
+  };
+}
+
+export async function publishNowTool(
+  context: ToolContext,
+  input: UnifiedPostInput
+): Promise<SafePublishResult> {
   assertValidPostInput(input);
   assertPublishablePlatforms(input.platforms);
   requireDryRunOrConfirmation(input, "publish_now");
 
-  const mediaUrls = await resolveMediaUrls(context, input);
-  const connectedAccountIds = parseConnectedAccountIds(input);
-  const accountByPlatform = await resolveAccountsForPlatforms(
-    context,
-    input.platforms,
-    input.connectedAccountId,
-    connectedAccountIds
-  );
-
   if (input.dryRun) {
+    const mediaUrls = await resolveMediaUrls(context, input);
+    const connectedAccountIds = parseConnectedAccountIds(input);
+    const accountByPlatform = await resolveAccountsForPlatforms(
+      context,
+      input.platforms,
+      input.connectedAccountId,
+      connectedAccountIds
+    );
     return {
       ok: true,
       dryRun: true,
@@ -567,99 +649,124 @@ export async function publishNowTool(context: ToolContext, input: UnifiedPostInp
     };
   }
 
-  const userId = await requireUser(context);
-  const results: Record<string, unknown> = {};
-  let overallOk = true;
-
-  for (const platform of input.platforms) {
-    try {
-      const accountRef = accountByPlatform.get(platform);
-      if (!accountRef) {
-        results[platform] = {
-          ok: false,
-          errorCode: "ACCOUNT_REQUIRED",
-          errorMessage: `No active connected account was found for ${platform}.`
-        };
-        overallOk = false;
-        continue;
-      }
-
-      const [account] = await context.database.db
-        .select()
-        .from(connectedAccounts)
-        .where(eq(connectedAccounts.id, accountRef.id))
-        .limit(1);
-
-      if (!account) {
-        results[platform] = {
-          ok: false,
-          errorCode: "ACCOUNT_REQUIRED",
-          errorMessage: `No active connected account was found for ${platform}.`
-        };
-        overallOk = false;
-        continue;
-      }
-
-      const { token, refreshed } = await getValidTokenForPlatform(context.database, platform, account);
-      const adapter = requireAdapter(platform);
-      const publishResult = await adapter.publishPost(
-        {
-          ...input,
-          options: {
-            ...input.options,
-            mediaUrls
-          }
-        },
-        token,
-        account.platformAccountId
-      );
-
-      if (!publishResult.ok && publishResult.errorCode === "AUTH_ERROR") {
-        await context.database.db
-          .update(connectedAccounts)
-          .set({ status: "reconnect_required", updatedAt: new Date().toISOString() })
-          .where(eq(connectedAccounts.id, account.id));
-      }
-
-      await context.database.db.insert(publishLogs).values({
-        id: randomUUID(),
-        userId,
-        platform,
-        connectedAccountId: account.id,
-        requestPayloadRedacted: publishResult.requestPayloadRedacted ?? null,
-        responsePayloadRedacted: publishResult.responsePayloadRedacted ?? null,
-        status: publishResult.ok ? "success" : "failed",
-        platformPostId: publishResult.platformPostId ?? null,
-        errorCode: publishResult.errorCode ?? null,
-        errorMessage: publishResult.errorMessage ?? null
-      });
-
-      results[platform] = { ...publishResult, tokenRefreshed: refreshed };
-      if (!publishResult.ok) {
-        overallOk = false;
-      }
-    } catch (err: unknown) {
-      overallOk = false;
-      if (isTokenResolutionError(err)) {
-        results[platform] = {
-          ok: false,
-          errorCode: err.code,
-          errorMessage: err.message
-        };
-      } else {
-        results[platform] = {
-          ok: false,
-          errorCode: "PUBLISHING_EXCEPTION",
-          errorMessage: err instanceof Error ? err.message : "Publishing failed."
-        };
-      }
-    }
+  if (!input.idempotencyKey) {
+    throw new ToolSafetyError(
+      "IDEMPOTENCY_KEY_REQUIRED",
+      "Confirmed publish_now calls require an idempotencyKey."
+    );
+  }
+  if (input.platforms.length !== 1) {
+    throw new ToolSafetyError(
+      "ONE_PLATFORM_PER_LIVE_CALL",
+      "Confirmed idempotent publish_now calls require exactly one platform."
+    );
   }
 
-  return {
-    ok: overallOk,
-    results
-  };
+  const userId = await requireUser(context);
+  const replay = await replayPublishReservation(context, userId, input.idempotencyKey);
+  if (replay) return replay;
+
+  const mediaUrls = await resolveMediaUrls(context, input);
+  const connectedAccountIds = parseConnectedAccountIds(input);
+  const accountByPlatform = await resolveAccountsForPlatforms(
+    context,
+    input.platforms,
+    input.connectedAccountId,
+    connectedAccountIds
+  );
+  const platform = input.platforms[0]!;
+  const accountRef = accountByPlatform.get(platform);
+  if (!accountRef) {
+    throw new ToolSafetyError("ACCOUNT_REQUIRED", `No active connected account was found for ${platform}.`);
+  }
+  const [account] = await context.database.db
+    .select()
+    .from(connectedAccounts)
+    .where(and(eq(connectedAccounts.id, accountRef.id), eq(connectedAccounts.userId, userId)))
+    .limit(1);
+  if (!account) {
+    throw new ToolSafetyError("ACCOUNT_REQUIRED", `No active connected account was found for ${platform}.`);
+  }
+
+  const reservationId = randomUUID();
+  try {
+    await context.database.db.insert(publishLogs).values({
+      id: reservationId,
+      userId,
+      platform,
+      connectedAccountId: account.id,
+      status: "active",
+      executionState: "publishing",
+      idempotencyKey: input.idempotencyKey,
+      updatedAt: new Date().toISOString()
+    });
+  } catch {
+    const concurrentReplay = await replayPublishReservation(context, userId, input.idempotencyKey);
+    if (concurrentReplay) return concurrentReplay;
+    throw new ToolSafetyError("IDEMPOTENCY_RESERVATION_FAILED", "The publish could not be reserved safely.");
+  }
+
+  let safe: SafePublishResult;
+  try {
+    const { token, refreshed } = await getValidTokenForPlatform(context.database, platform, account);
+    const adapter = requireAdapter(platform);
+    const publishResult = await adapter.publishPost(
+      { ...input, options: { ...input.options, mediaUrls } },
+      token,
+      account.platformAccountId
+    );
+    if (!publishResult.ok && publishResult.errorCode === "AUTH_ERROR") {
+      await context.database.db
+        .update(connectedAccounts)
+        .set({ status: "reconnect_required", updatedAt: new Date().toISOString() })
+        .where(eq(connectedAccounts.id, account.id));
+    }
+    const platformResult = publishResult.ok
+      ? { ok: true, platformPostId: publishResult.platformPostId ?? null, tokenRefreshed: refreshed }
+      : {
+          ok: false,
+          errorCode: publishResult.errorCode ?? "PUBLISH_FAILED",
+          errorMessage: "The platform could not complete this post."
+        };
+    safe = {
+      ok: publishResult.ok,
+      replayed: false,
+      state: publishResult.ok ? "succeeded" : "failed",
+      platformPostId: publishResult.platformPostId ?? undefined,
+      errorCode: publishResult.errorCode ?? undefined,
+      errorMessage: publishResult.ok ? undefined : "The platform could not complete this post.",
+      results: { [platform]: platformResult }
+    };
+  } catch (error: unknown) {
+    const failure = isTokenResolutionError(error)
+      ? { code: error.code, message: error.message }
+      : { code: "PUBLISHING_EXCEPTION", message: "Publishing failed." };
+    safe = {
+      ok: false,
+      replayed: false,
+      state: "failed",
+      errorCode: failure.code,
+      errorMessage: failure.message,
+      results: {
+        [platform]: { ok: false, errorCode: failure.code, errorMessage: failure.message }
+      }
+    };
+  }
+
+  await context.database.db
+    .update(publishLogs)
+    .set({
+      status: safe.ok ? "success" : "failed",
+      executionState: safe.state,
+      safeResultJson: JSON.stringify(safe),
+      platformPostId: safe.platformPostId ?? null,
+      errorCode: safe.errorCode ?? null,
+      errorMessage: safe.errorMessage ?? null,
+      completedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    })
+    .where(eq(publishLogs.id, reservationId));
+  return safe;
 }
 
 export async function getScheduledPostsTool(context: ToolContext, input: { platform?: Platform; status?: string }) {
