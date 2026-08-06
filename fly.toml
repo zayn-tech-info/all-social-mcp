@@ -4,7 +4,7 @@
 # Secrets: fly secrets set TOKEN_ENCRYPTION_KEY=... JWT_SECRET=... (and OAuth keys)
 # Then:    fly deploy
 
-app = "socialmcp"
+app = "all-social-mpc"
 primary_region = "lhr"
 
 [build]
