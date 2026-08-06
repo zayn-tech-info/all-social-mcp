@@ -1,0 +1,46 @@
+# Push to main → deploy SocialMCP (API + worker + MCP HTTP proxy) to Fly.
+#
+# One-time GitHub setup:
+#   1. fly tokens create deploy -x 999999h -a all-social-mcp
+#      (or a personal org deploy token with access to this app)
+#   2. GitHub repo → Settings → Secrets and variables → Actions
+#      → New repository secret: FLY_API_TOKEN = <token>
+#
+# Optional: use a fine-grained token that can only deploy this app.
+
+name: Deploy Fly
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - "packages/**"
+      - "scripts/**"
+      - "Dockerfile"
+      - "fly.toml"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "package.json"
+      - ".github/workflows/deploy-fly.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: fly-all-social-mcp
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy all-social-mcp
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Deploy
+        run: flyctl deploy --remote-only --app all-social-mcp
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
