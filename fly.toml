@@ -14,9 +14,11 @@ primary_region = "lhr"
   PORT = "8080"
   DATABASE_URL = "file:/data/socialmcp.db"
   SOCIALMCP_ROOT = "/app"
-  # Set public URLs after first deploy (or via secrets), e.g.:
+  MCP_HTTP_PORT = "3334"
+  # Public URLs + OAuth (prefer fly secrets):
   # SOCIALMCP_BASE_URL = "https://mcp.sochestral.shop"
   # SOCIALMCP_CALLBACK_BASE_URL = "https://mcp.sochestral.shop"
+  # PRODUCT_OAUTH_RETURN_URL = "https://app.sochestral.shop/app/settings/connectors"
 
 [http_service]
   internal_port = 8080
