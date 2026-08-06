@@ -4,7 +4,7 @@
 # Secrets: fly secrets set TOKEN_ENCRYPTION_KEY=... JWT_SECRET=... (and OAuth keys)
 # Then:    fly deploy
 
-app = "all-social-mpc"
+app = "all-social-mcp"
 primary_region = "lhr"
 
 [build]
@@ -14,9 +14,9 @@ primary_region = "lhr"
   PORT = "8080"
   DATABASE_URL = "file:/data/socialmcp.db"
   SOCIALMCP_ROOT = "/app"
-  # Set public URLs after first deploy (or via secrets):
-  # SOCIALMCP_BASE_URL = "https://socialmcp.fly.dev"
-  # SOCIALMCP_CALLBACK_BASE_URL = "https://socialmcp.fly.dev"
+  # Set public URLs after first deploy (or via secrets), e.g.:
+  # SOCIALMCP_BASE_URL = "https://mcp.sochestral.shop"
+  # SOCIALMCP_CALLBACK_BASE_URL = "https://mcp.sochestral.shop"
 
 [http_service]
   internal_port = 8080
