@@ -29,6 +29,15 @@ function readWorkerHeartbeatAgeMs(): number | null {
   }
 }
 
+app.get("/", (c) =>
+  c.json({
+    ok: true,
+    service: "socialmcp-api",
+    health: "/health",
+    mcp: "/mcp"
+  })
+);
+
 app.get("/health", (c) => {
   const ageMs = readWorkerHeartbeatAgeMs();
   const workerOk = ageMs != null && ageMs <= WORKER_STALE_MS;
