@@ -8,7 +8,9 @@ import {
   THREADS_OAUTH_SCOPE_STRING,
   LINKEDIN_OAUTH_SCOPE_STRING,
   INSTAGRAM_OAUTH_SCOPE_STRING,
+  FACEBOOK_GRAPH_API_VERSION,
   buildFacebookLoginAuthorizeUrl,
+  fetchLinkedInUserInfo,
   isPublishablePlatform,
   requireAdapter,
   ThreadsAdapter,
@@ -59,6 +61,7 @@ interface ConnectedAccountPublic {
   platformAccountId: string;
   platformUsername: string | null;
   displayName: string | null;
+  avatarUrl: string | null;
   scopes: string | null;
   tokenType: string | null;
   expiresAt: string | null;
@@ -243,9 +246,21 @@ export async function listConnectedAccountsTool(context: ToolContext, input: { p
     .select()
     .from(connectedAccounts)
     .where(eq(connectedAccounts.userId, context.userId));
-  const accounts = rows
-    .filter((account) => !input.platform || account.platform === input.platform)
-    .map(toPublicConnectedAccount);
+  const filtered = rows.filter(
+    (account) => !input.platform || account.platform === input.platform
+  );
+  const accounts = await Promise.all(
+    filtered.map(async (account) => {
+      const enriched = await ensureCachedAvatarUrl(context, account);
+      if (!enriched) {
+        return toPublicConnectedAccount(account);
+      }
+      return toPublicConnectedAccount({
+        ...account,
+        metadataJson: enriched.metadataJson
+      });
+    })
+  );
 
   return {
     ok: true,
@@ -772,28 +787,65 @@ export async function publishNowTool(
 export async function getScheduledPostsTool(context: ToolContext, input: { platform?: Platform; status?: string }) {
   await requireUser(context);
   const rows = await context.database.db
-    .select()
+    .select({
+      id: scheduledPosts.id,
+      postVariantId: scheduledPosts.postVariantId,
+      userId: scheduledPosts.userId,
+      platform: scheduledPosts.platform,
+      connectedAccountId: scheduledPosts.connectedAccountId,
+      publishAt: scheduledPosts.publishAt,
+      originalPublishAt: scheduledPosts.originalPublishAt,
+      timezone: scheduledPosts.timezone,
+      status: scheduledPosts.status,
+      attemptCount: scheduledPosts.attemptCount,
+      lastError: scheduledPosts.lastError,
+      idempotencyKey: scheduledPosts.idempotencyKey,
+      createdAt: scheduledPosts.createdAt,
+      updatedAt: scheduledPosts.updatedAt,
+      contentText: postVariants.contentText,
+      contentJson: postVariants.contentJson
+    })
     .from(scheduledPosts)
+    .leftJoin(postVariants, eq(scheduledPosts.postVariantId, postVariants.id))
     .where(eq(scheduledPosts.userId, context.userId));
   const scheduled = rows
     .filter((row) => !input.platform || row.platform === input.platform)
     .filter((row) => !input.status || row.status === input.status)
-    .map((row) => ({
-      id: row.id,
-      postVariantId: row.postVariantId,
-      userId: row.userId,
-      platform: row.platform,
-      connectedAccountId: row.connectedAccountId,
-      publishAt: row.publishAt,
-      originalPublishAt: row.originalPublishAt ?? row.publishAt,
-      timezone: row.timezone,
-      status: row.status,
-      attemptCount: row.attemptCount,
-      lastError: row.lastError,
-      idempotencyKey: row.idempotencyKey,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt
-    }));
+    .map((row) => {
+      const contentText = row.contentText?.trim() ? row.contentText : null;
+      let mediaUrls: string[] = [];
+      if (row.contentJson) {
+        try {
+          const parsed = JSON.parse(row.contentJson) as { mediaUrls?: unknown };
+          if (Array.isArray(parsed.mediaUrls)) {
+            mediaUrls = parsed.mediaUrls.filter(
+              (url): url is string => typeof url === "string" && url.startsWith("https://")
+            );
+          }
+        } catch {
+          mediaUrls = [];
+        }
+      }
+      return {
+        id: row.id,
+        postVariantId: row.postVariantId,
+        userId: row.userId,
+        platform: row.platform,
+        connectedAccountId: row.connectedAccountId,
+        publishAt: row.publishAt,
+        originalPublishAt: row.originalPublishAt ?? row.publishAt,
+        timezone: row.timezone,
+        status: row.status,
+        attemptCount: row.attemptCount,
+        lastError: row.lastError,
+        idempotencyKey: row.idempotencyKey,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        contentText,
+        captionPreview: contentText ? contentText.slice(0, 80) : null,
+        mediaUrls
+      };
+    });
 
   return {
     ok: true,
@@ -839,6 +891,197 @@ export async function cancelScheduledPostTool(
     ok: true,
     scheduledPostId: input.scheduledPostId,
     status: "cancelled"
+  };
+}
+
+export async function rescheduleScheduledPostTool(
+  context: ToolContext,
+  input: { scheduledPostId: string; publishAt: string; dryRun?: boolean; confirm?: boolean }
+) {
+  requireDryRunOrConfirmation(input, "reschedule_scheduled_post");
+  await requireUser(context);
+  assertFutureSchedule(input.publishAt);
+
+  const [existing] = await context.database.db
+    .select()
+    .from(scheduledPosts)
+    .where(and(eq(scheduledPosts.id, input.scheduledPostId), eq(scheduledPosts.userId, context.userId)))
+    .limit(1);
+
+  if (!existing) {
+    throw new ToolSafetyError("SCHEDULED_POST_NOT_FOUND", "Scheduled post was not found.", {
+      scheduledPostId: input.scheduledPostId
+    });
+  }
+
+  if (existing.status !== "scheduled" && existing.status !== "cancelled") {
+    throw new ToolSafetyError(
+      "SCHEDULED_POST_NOT_RESCHEDULABLE",
+      `Only scheduled or cancelled posts can be rescheduled (current status: ${existing.status}).`,
+      { scheduledPostId: input.scheduledPostId, status: existing.status }
+    );
+  }
+
+  const publishAt = new Date(input.publishAt).toISOString();
+  const nextStatus = "scheduled" as const;
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      wouldReschedule: {
+        id: existing.id,
+        status: nextStatus,
+        previousStatus: existing.status,
+        publishAt,
+        previousPublishAt: existing.publishAt
+      }
+    };
+  }
+
+  const updatedAt = new Date().toISOString();
+  await context.database.db
+    .update(scheduledPosts)
+    .set({
+      publishAt,
+      status: nextStatus,
+      lastError: null,
+      attemptCount: 0,
+      updatedAt
+    })
+    .where(eq(scheduledPosts.id, input.scheduledPostId));
+
+  return {
+    ok: true,
+    scheduled: {
+      id: existing.id,
+      postVariantId: existing.postVariantId,
+      userId: existing.userId,
+      platform: existing.platform,
+      connectedAccountId: existing.connectedAccountId,
+      publishAt,
+      originalPublishAt: existing.originalPublishAt ?? existing.publishAt,
+      timezone: existing.timezone,
+      status: nextStatus,
+      attemptCount: 0,
+      lastError: null,
+      idempotencyKey: existing.idempotencyKey,
+      createdAt: existing.createdAt,
+      updatedAt
+    }
+  };
+}
+
+export async function updateScheduledPostContentTool(
+  context: ToolContext,
+  input: {
+    scheduledPostId: string;
+    text?: string;
+    mediaUrls?: string[];
+    dryRun?: boolean;
+    confirm?: boolean;
+  }
+) {
+  requireDryRunOrConfirmation(input, "update_scheduled_post_content");
+  await requireUser(context);
+
+  if (input.text === undefined && input.mediaUrls === undefined) {
+    throw new ToolSafetyError(
+      "SCHEDULED_CONTENT_UPDATE_REQUIRED",
+      "Provide text and/or mediaUrls to update scheduled post content."
+    );
+  }
+
+  const [existing] = await context.database.db
+    .select()
+    .from(scheduledPosts)
+    .where(and(eq(scheduledPosts.id, input.scheduledPostId), eq(scheduledPosts.userId, context.userId)))
+    .limit(1);
+
+  if (!existing) {
+    throw new ToolSafetyError("SCHEDULED_POST_NOT_FOUND", "Scheduled post was not found.", {
+      scheduledPostId: input.scheduledPostId
+    });
+  }
+
+  if (existing.status !== "scheduled" && existing.status !== "cancelled") {
+    throw new ToolSafetyError(
+      "SCHEDULED_POST_NOT_EDITABLE",
+      `Only scheduled or cancelled posts can update content (current status: ${existing.status}).`,
+      { scheduledPostId: input.scheduledPostId, status: existing.status }
+    );
+  }
+
+  const [variant] = await context.database.db
+    .select()
+    .from(postVariants)
+    .where(eq(postVariants.id, existing.postVariantId))
+    .limit(1);
+
+  if (!variant) {
+    throw new ToolSafetyError("POST_VARIANT_NOT_FOUND", "Linked post variant was not found.", {
+      postVariantId: existing.postVariantId
+    });
+  }
+
+  let parsedJson: Record<string, unknown> = {};
+  try {
+    parsedJson = variant.contentJson ? (JSON.parse(variant.contentJson) as Record<string, unknown>) : {};
+  } catch {
+    parsedJson = {};
+  }
+
+  const nextText = input.text !== undefined ? input.text : (variant.contentText ?? "");
+  const nextMediaUrls =
+    input.mediaUrls !== undefined
+      ? input.mediaUrls
+      : Array.isArray(parsedJson.mediaUrls)
+        ? (parsedJson.mediaUrls as string[])
+        : [];
+
+  const nextContentJson = {
+    ...parsedJson,
+    mediaUrls: nextMediaUrls,
+    options: {
+      ...((parsedJson.options as Record<string, unknown> | undefined) ?? {}),
+      mediaUrls: nextMediaUrls
+    }
+  };
+
+  if (input.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      wouldUpdate: {
+        id: existing.id,
+        text: nextText,
+        mediaUrls: nextMediaUrls
+      }
+    };
+  }
+
+  const updatedAt = new Date().toISOString();
+  await context.database.db
+    .update(postVariants)
+    .set({
+      contentText: nextText,
+      contentJson: JSON.stringify(nextContentJson),
+      updatedAt
+    })
+    .where(eq(postVariants.id, variant.id));
+
+  return {
+    ok: true,
+    scheduled: {
+      id: existing.id,
+      postVariantId: existing.postVariantId,
+      platform: existing.platform,
+      publishAt: existing.publishAt,
+      status: existing.status,
+      text: nextText,
+      mediaUrls: nextMediaUrls,
+      updatedAt
+    }
   };
 }
 
@@ -1826,6 +2069,158 @@ function buildIdempotencyKey(
   return createHash("sha256").update(base).digest("hex");
 }
 
+function avatarUrlFromMetadata(metadataJson: string | null): string | null {
+  if (!metadataJson) return null;
+  try {
+    const metadata = JSON.parse(metadataJson) as { avatarUrl?: unknown };
+    return typeof metadata.avatarUrl === "string" &&
+      metadata.avatarUrl.startsWith("https://")
+      ? metadata.avatarUrl
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseAccountMetadata(metadataJson: string | null): Record<string, unknown> {
+  if (!metadataJson) return {};
+  try {
+    const parsed = JSON.parse(metadataJson) as unknown;
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function mergeAvatarIntoMetadataJson(
+  metadataJson: string | null,
+  avatarUrl: string
+): string {
+  return JSON.stringify({
+    ...parseAccountMetadata(metadataJson),
+    avatarUrl
+  });
+}
+
+function isAvatarCapablePlatform(
+  platform: string
+): platform is "threads" | "linkedin_personal" | "instagram" {
+  return (
+    platform === "threads" ||
+    platform === "linkedin_personal" ||
+    platform === "instagram"
+  );
+}
+
+function normalizeHttpsAvatarUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.startsWith("https://")) return trimmed;
+  if (trimmed.startsWith("//")) return `https:${trimmed}`;
+  return null;
+}
+
+async function fetchAvatarFromPlatform(
+  platform: "threads" | "linkedin_personal" | "instagram",
+  token: string,
+  platformAccountId: string
+): Promise<string | null> {
+  if (platform === "threads") {
+    const response = await fetch(
+      `https://graph.threads.net/v1.0/me?fields=threads_profile_picture_url&access_token=${encodeURIComponent(token)}`
+    );
+    if (!response.ok) return null;
+    const data = (await response.json()) as { threads_profile_picture_url?: string };
+    return normalizeHttpsAvatarUrl(data.threads_profile_picture_url);
+  }
+
+  if (platform === "linkedin_personal") {
+    // userinfo throws on non-OK; soft-fail like Threads/Instagram so list stays up.
+    try {
+      const info = await fetchLinkedInUserInfo(token);
+      return normalizeHttpsAvatarUrl(info.picture);
+    } catch (error) {
+      console.error(
+        "[socialmcp:avatar] LinkedIn userinfo avatar fetch failed:",
+        error instanceof Error ? error.message : error
+      );
+      return null;
+    }
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/${encodeURIComponent(platformAccountId)}?fields=profile_picture_url&access_token=${encodeURIComponent(token)}`
+  );
+  if (!response.ok) return null;
+  const data = (await response.json()) as { profile_picture_url?: string };
+  return normalizeHttpsAvatarUrl(data.profile_picture_url);
+}
+
+async function ensureCachedAvatarUrl(
+  context: ToolContext,
+  account: typeof connectedAccounts.$inferSelect
+): Promise<{ avatarUrl: string; metadataJson: string } | null> {
+  const existing = avatarUrlFromMetadata(account.metadataJson);
+  if (existing) {
+    return {
+      avatarUrl: existing,
+      metadataJson: account.metadataJson ?? mergeAvatarIntoMetadataJson(null, existing)
+    };
+  }
+  if (account.status !== "active" || !isAvatarCapablePlatform(account.platform)) {
+    return null;
+  }
+
+  try {
+    const { token } = await getValidTokenForPlatform(
+      context.database,
+      account.platform,
+      account
+    );
+
+    const [fresh] = await context.database.db
+      .select()
+      .from(connectedAccounts)
+      .where(eq(connectedAccounts.id, account.id))
+      .limit(1);
+    const row = fresh ?? account;
+    const cachedAfterRefresh = avatarUrlFromMetadata(row.metadataJson);
+    if (cachedAfterRefresh) {
+      return {
+        avatarUrl: cachedAfterRefresh,
+        metadataJson:
+          row.metadataJson ?? mergeAvatarIntoMetadataJson(null, cachedAfterRefresh)
+      };
+    }
+
+    const avatarUrl = await fetchAvatarFromPlatform(
+      account.platform,
+      token,
+      row.platformAccountId
+    );
+    if (!avatarUrl) return null;
+
+    const metadataJson = mergeAvatarIntoMetadataJson(row.metadataJson, avatarUrl);
+    await context.database.db
+      .update(connectedAccounts)
+      .set({
+        metadataJson,
+        updatedAt: new Date().toISOString()
+      })
+      .where(eq(connectedAccounts.id, row.id));
+
+    return { avatarUrl, metadataJson };
+  } catch (error) {
+    console.error(
+      `[socialmcp:avatar] failed for ${account.platform} ${account.id}:`,
+      error instanceof Error ? error.message : error
+    );
+    return null;
+  }
+}
+
 function toPublicConnectedAccount(account: typeof connectedAccounts.$inferSelect): ConnectedAccountPublic {
   return {
     id: account.id,
@@ -1834,6 +2229,7 @@ function toPublicConnectedAccount(account: typeof connectedAccounts.$inferSelect
     platformAccountId: account.platformAccountId,
     platformUsername: account.platformUsername,
     displayName: account.displayName,
+    avatarUrl: avatarUrlFromMetadata(account.metadataJson),
     scopes: account.scopes,
     tokenType: account.tokenType,
     expiresAt: account.expiresAt,

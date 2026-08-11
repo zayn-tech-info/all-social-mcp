@@ -12,6 +12,7 @@ describe("pickInstagramConnectAccount", () => {
         igUserId: "ig1",
         username: "one",
         displayName: "One",
+        avatarUrl: null,
         facebookPageId: "page1",
         facebookPageName: "Page One",
         pageAccessToken: "token1"
@@ -28,6 +29,7 @@ describe("pickInstagramConnectAccount", () => {
         igUserId: "ig1",
         username: "first",
         displayName: null,
+        avatarUrl: null,
         facebookPageId: "page1",
         facebookPageName: "First Page",
         pageAccessToken: "token1"
@@ -36,6 +38,7 @@ describe("pickInstagramConnectAccount", () => {
         igUserId: "ig2",
         username: "second",
         displayName: null,
+        avatarUrl: null,
         facebookPageId: "page2",
         facebookPageName: "Second Page",
         pageAccessToken: "token2"

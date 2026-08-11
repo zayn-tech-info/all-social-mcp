@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { eq } from "drizzle-orm";
 import { connectedAccounts, createDb, posts, postVariants, scheduledPosts } from "@socialmcp/database";
 import { encryptSecret } from "@socialmcp/crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,10 +8,13 @@ import { ensureCurrentUser, ensureLocalDefaultUser, localDefaultUserId, type Too
 import { ToolSafetyError } from "../lib/safety.js";
 import {
   cancelScheduledPostTool,
+  rescheduleScheduledPostTool,
+  updateScheduledPostContentTool,
   createDraftTool,
   deletePostTool,
   getPlatformLimitsTool,
   getPostStatusTool,
+  getScheduledPostsTool,
   listConnectedAccountsTool,
   listPostsTool,
   publishNowTool,
@@ -295,6 +299,26 @@ describe("MCP tool service", () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.connectedAccountId).toBe(accountId);
     expect(rows[0]?.status).toBe("scheduled");
+  });
+
+  it("get_scheduled_posts returns caption text from the post variant", async () => {
+    const accountId = await seedConnectedAccount("threads");
+    await schedulePostTool(context, {
+      platforms: ["threads"],
+      text: "Caption for the calendar list",
+      scheduledAt: futureIso(),
+      connectedAccountId: accountId,
+      confirm: true
+    });
+
+    const listed = await getScheduledPostsTool(context, { status: "scheduled" });
+    expect(listed.ok).toBe(true);
+    expect(listed.scheduled).toHaveLength(1);
+    expect(listed.scheduled[0]).toMatchObject({
+      contentText: "Caption for the calendar list",
+      captionPreview: "Caption for the calendar list",
+      connectedAccountId: accountId
+    });
   });
 
   it("publish_now dry run returns preview without calling Threads", async () => {
@@ -697,6 +721,119 @@ describe("MCP tool service", () => {
     expect(serialized).not.toContain("encrypted-refresh-token");
   });
 
+  it("list_connected_accounts returns cached metadata avatarUrl without platform fetch", async () => {
+    await seedConnectedAccount("threads", {
+      metadataJson: {
+        scaffoldOnly: false,
+        avatarUrl: "https://cdn.example/cached-avatar.jpg"
+      }
+    });
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+
+    const result = await listConnectedAccountsTool(context, {});
+
+    expect(result.accounts[0]?.avatarUrl).toBe("https://cdn.example/cached-avatar.jpg");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("list_connected_accounts lazily fetches and caches a Threads avatar", async () => {
+    await seedConnectedAccount("threads", { withRealEncryptedToken: true });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          threads_profile_picture_url: "https://cdn.example/threads-avatar.jpg"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const first = await listConnectedAccountsTool(context, {});
+    expect(first.accounts[0]?.avatarUrl).toBe("https://cdn.example/threads-avatar.jpg");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const [row] = await context.database.db.select().from(connectedAccounts);
+    expect(JSON.parse(row?.metadataJson ?? "{}")).toMatchObject({
+      avatarUrl: "https://cdn.example/threads-avatar.jpg"
+    });
+
+    fetchMock.mockClear();
+    const second = await listConnectedAccountsTool(context, {});
+    expect(second.accounts[0]?.avatarUrl).toBe("https://cdn.example/threads-avatar.jpg");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("list_connected_accounts lazily fetches and caches a LinkedIn avatar from userinfo picture", async () => {
+    process.env.LINKEDIN_CLIENT_ID = "test-li-client";
+    process.env.LINKEDIN_CLIENT_SECRET = "test-li-secret";
+    await seedConnectedAccount("linkedin_personal", { withRealEncryptedToken: true });
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          sub: "li_sub_123",
+          name: "Ada Lovelace",
+          picture: "https://media.licdn.com/dms/image/avatar.jpg"
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const first = await listConnectedAccountsTool(context, {});
+    expect(first.accounts[0]?.avatarUrl).toBe("https://media.licdn.com/dms/image/avatar.jpg");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://api.linkedin.com/v2/userinfo",
+      expect.objectContaining({
+        method: "GET",
+        headers: expect.objectContaining({
+          Authorization: "Bearer test-access-token"
+        })
+      })
+    );
+
+    const [row] = await context.database.db.select().from(connectedAccounts);
+    expect(JSON.parse(row?.metadataJson ?? "{}")).toMatchObject({
+      avatarUrl: "https://media.licdn.com/dms/image/avatar.jpg"
+    });
+
+    fetchMock.mockClear();
+    const second = await listConnectedAccountsTool(context, {});
+    expect(second.accounts[0]?.avatarUrl).toBe("https://media.licdn.com/dms/image/avatar.jpg");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("list_connected_accounts fails soft when LinkedIn userinfo returns DISABLED_APPLICATION", async () => {
+    process.env.LINKEDIN_CLIENT_ID = "test-li-client";
+    process.env.LINKEDIN_CLIENT_SECRET = "test-li-secret";
+    await seedConnectedAccount("linkedin_personal", { withRealEncryptedToken: true });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          status: 401,
+          serviceErrorCode: 65606,
+          code: "DISABLED_APPLICATION",
+          message: "Application is disabled"
+        }),
+        { status: 401, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const result = await listConnectedAccountsTool(context, {});
+
+    expect(result.ok).toBe(true);
+    expect(result.accounts).toHaveLength(1);
+    expect(result.accounts[0]?.avatarUrl).toBeNull();
+  });
+
+  it("list_connected_accounts fails soft when avatar fetch errors", async () => {
+    await seedConnectedAccount("threads", { withRealEncryptedToken: true });
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
+
+    const result = await listConnectedAccountsTool(context, {});
+
+    expect(result.ok).toBe(true);
+    expect(result.accounts).toHaveLength(1);
+    expect(result.accounts[0]?.avatarUrl).toBeNull();
+  });
+
   it("cancel_scheduled_post requires confirmation and updates status", async () => {
     const accountId = await seedConnectedAccount("threads");
     const scheduled = await schedulePostTool(context, {
@@ -726,6 +863,209 @@ describe("MCP tool service", () => {
 
     expect(result.status).toBe("cancelled");
     expect(rows[0]?.status).toBe("cancelled");
+  });
+
+  it("reschedule_scheduled_post updates publishAt for scheduled rows", async () => {
+    const accountId = await seedConnectedAccount("threads");
+    const scheduled = await schedulePostTool(context, {
+      platforms: ["threads"],
+      text: "Reschedule me locally",
+      scheduledAt: futureIso(),
+      connectedAccountId: accountId,
+      confirm: true
+    });
+    if (!("scheduled" in scheduled)) {
+      throw new Error("Expected schedule_post to create local scheduled rows.");
+    }
+    const scheduledPostId = scheduled.scheduled?.[0]?.id;
+    if (!scheduledPostId) {
+      throw new Error("Expected a scheduled post id.");
+    }
+
+    const nextPublishAt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
+
+    await expect(
+      rescheduleScheduledPostTool(context, {
+        scheduledPostId,
+        publishAt: nextPublishAt
+      })
+    ).rejects.toBeInstanceOf(ToolSafetyError);
+
+    const dryRun = await rescheduleScheduledPostTool(context, {
+      scheduledPostId,
+      publishAt: nextPublishAt,
+      dryRun: true
+    });
+    expect(dryRun).toMatchObject({
+      ok: true,
+      dryRun: true,
+      wouldReschedule: { id: scheduledPostId, publishAt: nextPublishAt }
+    });
+
+    const result = await rescheduleScheduledPostTool(context, {
+      scheduledPostId,
+      publishAt: nextPublishAt,
+      confirm: true
+    });
+    const rows = await context.database.db.select().from(scheduledPosts);
+
+    expect(result).toMatchObject({
+      ok: true,
+      scheduled: { id: scheduledPostId, publishAt: nextPublishAt, status: "scheduled" }
+    });
+    expect(rows[0]?.publishAt).toBe(nextPublishAt);
+  });
+
+  it("reschedule_scheduled_post rejects missing and published rows; reactivates cancelled", async () => {
+    const accountId = await seedConnectedAccount("threads");
+    const scheduled = await schedulePostTool(context, {
+      platforms: ["threads"],
+      text: "Will cancel then reschedule",
+      scheduledAt: futureIso(),
+      connectedAccountId: accountId,
+      confirm: true
+    });
+    const scheduledPostId = "scheduled" in scheduled ? scheduled.scheduled?.[0]?.id : undefined;
+    if (!scheduledPostId) {
+      throw new Error("Expected a scheduled post id.");
+    }
+
+    await expect(
+      rescheduleScheduledPostTool(context, {
+        scheduledPostId: "missing_sched",
+        publishAt: futureIso(),
+        confirm: true
+      })
+    ).rejects.toMatchObject({ code: "SCHEDULED_POST_NOT_FOUND" });
+
+    await cancelScheduledPostTool(context, { scheduledPostId, confirm: true });
+
+    const nextPublishAt = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000).toISOString();
+    const reactivated = await rescheduleScheduledPostTool(context, {
+      scheduledPostId,
+      publishAt: nextPublishAt,
+      confirm: true
+    });
+    expect(reactivated).toMatchObject({
+      ok: true,
+      scheduled: { id: scheduledPostId, publishAt: nextPublishAt, status: "scheduled" }
+    });
+
+    await context.database.db
+      .update(scheduledPosts)
+      .set({ status: "published" })
+      .where(eq(scheduledPosts.id, scheduledPostId));
+
+    await expect(
+      rescheduleScheduledPostTool(context, {
+        scheduledPostId,
+        publishAt: futureIso(),
+        confirm: true
+      })
+    ).rejects.toMatchObject({ code: "SCHEDULED_POST_NOT_RESCHEDULABLE" });
+  });
+
+  it("update_scheduled_post_content updates text and media for scheduled rows", async () => {
+    const accountId = await seedConnectedAccount("threads");
+    const scheduled = await schedulePostTool(context, {
+      platforms: ["threads"],
+      text: "Original caption",
+      mediaUrls: ["https://cdn.example/original.jpg"],
+      scheduledAt: futureIso(),
+      connectedAccountId: accountId,
+      confirm: true
+    });
+    if (!("scheduled" in scheduled)) {
+      throw new Error("Expected schedule_post to create local scheduled rows.");
+    }
+    const scheduledPostId = scheduled.scheduled?.[0]?.id;
+    if (!scheduledPostId) {
+      throw new Error("Expected a scheduled post id.");
+    }
+
+    await expect(
+      updateScheduledPostContentTool(context, {
+        scheduledPostId,
+        text: "Updated caption"
+      })
+    ).rejects.toBeInstanceOf(ToolSafetyError);
+
+    const dryRun = await updateScheduledPostContentTool(context, {
+      scheduledPostId,
+      text: "Updated caption",
+      mediaUrls: ["https://cdn.example/next.jpg"],
+      dryRun: true
+    });
+    expect(dryRun).toMatchObject({
+      ok: true,
+      dryRun: true,
+      wouldUpdate: {
+        id: scheduledPostId,
+        text: "Updated caption",
+        mediaUrls: ["https://cdn.example/next.jpg"]
+      }
+    });
+
+    const result = await updateScheduledPostContentTool(context, {
+      scheduledPostId,
+      text: "Updated caption",
+      mediaUrls: ["https://cdn.example/next.jpg"],
+      confirm: true
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      scheduled: {
+        id: scheduledPostId,
+        text: "Updated caption",
+        mediaUrls: ["https://cdn.example/next.jpg"],
+        status: "scheduled"
+      }
+    });
+
+    const listed = await getScheduledPostsTool(context, {});
+    const row = listed.scheduled.find((entry) => entry.id === scheduledPostId);
+    expect(row?.contentText).toBe("Updated caption");
+    expect(row?.mediaUrls).toEqual(["https://cdn.example/next.jpg"]);
+  });
+
+  it("update_scheduled_post_content rejects missing and non-scheduled rows", async () => {
+    const accountId = await seedConnectedAccount("threads");
+    const scheduled = await schedulePostTool(context, {
+      platforms: ["threads"],
+      text: "Will cancel then fail content update",
+      scheduledAt: futureIso(),
+      connectedAccountId: accountId,
+      confirm: true
+    });
+    const scheduledPostId = "scheduled" in scheduled ? scheduled.scheduled?.[0]?.id : undefined;
+    if (!scheduledPostId) {
+      throw new Error("Expected a scheduled post id.");
+    }
+
+    await expect(
+      updateScheduledPostContentTool(context, {
+        scheduledPostId: "missing_sched",
+        text: "Nope",
+        confirm: true
+      })
+    ).rejects.toMatchObject({ code: "SCHEDULED_POST_NOT_FOUND" });
+
+    await expect(
+      updateScheduledPostContentTool(context, {
+        scheduledPostId,
+        confirm: true
+      })
+    ).rejects.toMatchObject({ code: "SCHEDULED_CONTENT_UPDATE_REQUIRED" });
+
+    await cancelScheduledPostTool(context, { scheduledPostId, confirm: true });
+
+    await expect(
+      updateScheduledPostContentTool(context, {
+        scheduledPostId,
+        text: "Nope",
+        confirm: true
+      })
+    ).rejects.toMatchObject({ code: "SCHEDULED_POST_NOT_EDITABLE" });
   });
 
   it("reply_to_comment and delete_post require confirmation", async () => {

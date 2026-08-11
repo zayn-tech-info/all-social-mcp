@@ -4,6 +4,8 @@ import { toSafeToolError } from "../lib/safety.js";
 import type { ToolContext } from "../lib/context.js";
 import {
   cancelScheduledPostTool,
+  rescheduleScheduledPostTool,
+  updateScheduledPostContentTool,
   connectAccountTool,
   createDraftTool,
   deletePostTool,
@@ -34,6 +36,8 @@ import {
 import {
   buildThreadsComposeIntentSchema,
   cancelScheduledPostSchema,
+  rescheduleScheduledPostSchema,
+  updateScheduledPostContentSchema,
   connectAccountSchema,
   createDraftSchema,
   deletePostSchema,
@@ -151,6 +155,27 @@ export function registerSocialMcpTools(server: McpServer, context: ToolContext):
     "Cancel a local scheduled post row. Requires dryRun: true or confirm: true.",
     cancelScheduledPostSchema,
     (input) => cancelScheduledPostTool(context, input as Parameters<typeof cancelScheduledPostTool>[1])
+  );
+
+  registerTool(
+    server,
+    "reschedule_scheduled_post",
+    "Move a local scheduled post to a new future publishAt. Requires dryRun: true or confirm: true.",
+    rescheduleScheduledPostSchema,
+    (input) =>
+      rescheduleScheduledPostTool(context, input as Parameters<typeof rescheduleScheduledPostTool>[1])
+  );
+
+  registerTool(
+    server,
+    "update_scheduled_post_content",
+    "Update caption and/or media URLs on a local scheduled post (status=scheduled only). Requires dryRun: true or confirm: true.",
+    updateScheduledPostContentSchema,
+    (input) =>
+      updateScheduledPostContentTool(
+        context,
+        input as Parameters<typeof updateScheduledPostContentTool>[1],
+      )
   );
 
   registerTool(

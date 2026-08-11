@@ -55,6 +55,27 @@ export const cancelScheduledPostSchema = {
   confirm: z.boolean().optional()
 };
 
+export const rescheduleScheduledPostSchema = {
+  scheduledPostId: z.string().trim().min(1),
+  publishAt: z.string().trim().min(1),
+  dryRun: z.boolean().optional(),
+  confirm: z.boolean().optional()
+};
+
+export const updateScheduledPostContentSchema = {
+  scheduledPostId: z.string().trim().min(1),
+  text: z.string().optional(),
+  // Match get_scheduled_posts filtering — prefer https: prefix over strict URL()
+  // so signed CDN URLs with unusual query encoding still validate.
+  mediaUrls: z
+    .array(z.string().refine((value) => value.startsWith("https://"), {
+      message: "mediaUrls must be https URLs",
+    }))
+    .optional(),
+  dryRun: z.boolean().optional(),
+  confirm: z.boolean().optional()
+};
+
 export const getPostStatusSchema = {
   postId: z.string().trim().min(1).optional(),
   scheduledPostId: z.string().trim().min(1).optional()

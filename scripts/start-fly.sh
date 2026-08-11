@@ -24,14 +24,23 @@ echo "[socialmcp] starting MCP HTTP on 127.0.0.1:${MCP_HTTP_PORT}..." >&2
 node apps/mcp-server/dist/http.js &
 MCP_PID=$!
 
-echo "[socialmcp] starting worker..." >&2
-node apps/worker/dist/index.js &
-WORKER_PID=$!
+echo "[socialmcp] starting worker (supervised)..." >&2
+(
+  while true; do
+    node apps/worker/dist/index.js
+    code=$?
+    echo "[socialmcp] worker exited with ${code}; restarting in 2s..." >&2
+    sleep 2
+  done
+) &
+WORKER_SUPERVISOR_PID=$!
 
 shutdown() {
   echo "[socialmcp] shutting down..." >&2
-  kill "$WORKER_PID" "$MCP_PID" 2>/dev/null || true
-  wait "$WORKER_PID" 2>/dev/null || true
+  kill "$WORKER_SUPERVISOR_PID" "$MCP_PID" 2>/dev/null || true
+  # Best-effort: stop any leftover worker child
+  pkill -P "$WORKER_SUPERVISOR_PID" 2>/dev/null || true
+  wait "$WORKER_SUPERVISOR_PID" 2>/dev/null || true
   wait "$MCP_PID" 2>/dev/null || true
 }
 trap shutdown EXIT INT TERM

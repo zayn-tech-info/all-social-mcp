@@ -4,7 +4,7 @@ import { exchangeOAuthCodeForShortLivedToken, exchangeShortLivedForLongLivedToke
 import { loadEncryptionKey, encryptSecret } from "@socialmcp/crypto";
 import { connectedAccounts, users, type SocialMcpDatabase } from "@socialmcp/database";
 import { eq } from "drizzle-orm";
-import { upsertOAuthConnectedAccount } from "./connected-account-oauth.js";
+import { claimOAuthConnectedAccount } from "./connected-account-oauth.js";
 
 export function productOAuthReturnUrl(input: {
   platform: string;
@@ -100,18 +100,29 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         let threadsUserId = shortLived.user_id ? String(shortLived.user_id) : "";
         let platformUsername: string | null = null;
         let displayName: string | null = null;
+        let avatarUrl: string | null = null;
 
         try {
           const meResponse = await fetch(
-            `https://graph.threads.net/v1.0/me?fields=id,username,name&access_token=${longLived.access_token}`
+            `https://graph.threads.net/v1.0/me?fields=id,username,name,threads_profile_picture_url&access_token=${longLived.access_token}`
           );
           if (meResponse.ok) {
-            const meData = (await meResponse.json()) as { id?: string; username?: string; name?: string };
+            const meData = (await meResponse.json()) as {
+              id?: string;
+              username?: string;
+              name?: string;
+              threads_profile_picture_url?: string;
+            };
             if (meData.id) {
               threadsUserId = String(meData.id);
             }
             platformUsername = meData.username ?? null;
             displayName = meData.name ?? null;
+            avatarUrl =
+              typeof meData.threads_profile_picture_url === "string" &&
+              meData.threads_profile_picture_url.startsWith("https://")
+                ? meData.threads_profile_picture_url
+                : null;
           }
         } catch (meError) {
           console.error("[socialmcp:api] failed to fetch Threads user details, using fallback:", meError);
@@ -147,8 +158,14 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         // F. Upsert connected account record
         const expiresAt = new Date(Date.now() + longLived.expires_in * 1000).toISOString();
         const accountId = `acct_${platform}_${threadsUserId}`;
+        const threadsMetadata = {
+          scaffoldOnly: false,
+          oauthUserId: shortLived.user_id ?? null,
+          tokenIssuedAt: new Date().toISOString(),
+          ...(avatarUrl ? { avatarUrl } : {})
+        };
 
-        await upsertOAuthConnectedAccount(database, {
+        const { accountId: claimedAccountId } = await claimOAuthConnectedAccount(database, {
             id: accountId,
             userId: ownerUserId,
             platform,
@@ -161,11 +178,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
             tokenType: "bearer",
             expiresAt,
             status: "active",
-            metadataJson: JSON.stringify({
-              scaffoldOnly: false,
-              oauthUserId: shortLived.user_id ?? null,
-              tokenIssuedAt: new Date().toISOString()
-            })
+            metadataJson: JSON.stringify(threadsMetadata)
           }, {
             platformUsername,
             displayName: displayName ?? `Threads User ${threadsUserId}`,
@@ -174,18 +187,14 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
             expiresAt,
             status: "active",
             updatedAt: new Date().toISOString(),
-            metadataJson: JSON.stringify({
-              scaffoldOnly: false,
-              oauthUserId: shortLived.user_id ?? null,
-              tokenIssuedAt: new Date().toISOString()
-            })
+            metadataJson: JSON.stringify(threadsMetadata)
           });
 
         const response = {
           status: "connected",
           provider,
           platform,
-          accountId,
+          accountId: claimedAccountId,
           platformAccountId: threadsUserId,
           username: platformUsername
         };
@@ -246,6 +255,13 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
         const displayName = userInfo.name ?? `LinkedIn User ${userInfo.sub}`;
         const platformUsername = userInfo.email ?? userInfo.sub;
         const nowIso = new Date().toISOString();
+        const picture =
+          typeof userInfo.picture === "string" ? userInfo.picture.trim() : "";
+        const linkedInAvatar = picture.startsWith("https://")
+          ? picture
+          : picture.startsWith("//")
+            ? `https:${picture}`
+            : null;
         const metadata = {
           scaffoldOnly: false,
           personUrn: `urn:li:person:${userInfo.sub}`,
@@ -253,10 +269,11 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           refreshTokenExpiresAt:
             token.refresh_token_expires_in != null
               ? new Date(Date.now() + token.refresh_token_expires_in * 1000).toISOString()
-              : null
+              : null,
+          ...(linkedInAvatar ? { avatarUrl: linkedInAvatar } : {})
         };
 
-        await upsertOAuthConnectedAccount(database, {
+        const { accountId: claimedAccountId } = await claimOAuthConnectedAccount(database, {
             id: accountId,
             userId: ownerUserId,
             platform,
@@ -286,7 +303,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           status: "connected",
           provider,
           platform,
-          accountId,
+          accountId: claimedAccountId,
           platformAccountId: userInfo.sub,
           username: platformUsername
         };
@@ -359,10 +376,11 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           username: selected.username,
           igDisplayName: selected.displayName,
           tokenIssuedAt,
-          connectWarning
+          connectWarning,
+          ...(selected.avatarUrl ? { avatarUrl: selected.avatarUrl } : {})
         };
 
-        await upsertOAuthConnectedAccount(database, {
+        const { accountId: claimedAccountId } = await claimOAuthConnectedAccount(database, {
             id: accountId,
             userId: ownerUserId,
             platform,
@@ -391,7 +409,7 @@ export function registerOAuthRoutes(app: Hono, database: SocialMcpDatabase) {
           status: "connected",
           provider,
           platform,
-          accountId,
+          accountId: claimedAccountId,
           platformAccountId: selected.igUserId,
           username: selected.username,
           connectWarning

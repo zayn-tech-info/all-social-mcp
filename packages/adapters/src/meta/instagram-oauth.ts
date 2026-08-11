@@ -11,6 +11,7 @@ export interface InstagramBusinessAccount {
   igUserId: string;
   username: string | null;
   displayName: string | null;
+  avatarUrl: string | null;
   facebookPageId: string;
   facebookPageName: string | null;
   pageAccessToken: string | null;
@@ -19,13 +20,18 @@ export interface InstagramBusinessAccount {
 export { FACEBOOK_GRAPH_API_VERSION };
 
 const PAGE_ACCOUNT_FIELDS =
-  "id,name,access_token,instagram_business_account{id,username,name}";
+  "id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}";
 
 type RawPageRow = {
   id?: string;
   name?: string;
   access_token?: string;
-  instagram_business_account?: { id?: string; username?: string; name?: string };
+  instagram_business_account?: {
+    id?: string;
+    username?: string;
+    name?: string;
+    profile_picture_url?: string;
+  };
 };
 
 type PagedPageResponse = {
@@ -56,6 +62,11 @@ function mapPageRows(rows: RawPageRow[]): InstagramBusinessAccount[] {
       igUserId: String(ig.id),
       username: ig.username ?? null,
       displayName: ig.name ?? page.name ?? null,
+      avatarUrl:
+        typeof ig.profile_picture_url === "string" &&
+        ig.profile_picture_url.startsWith("https://")
+          ? ig.profile_picture_url
+          : null,
       facebookPageId: String(page.id),
       facebookPageName: page.name ?? null,
       pageAccessToken: page.access_token
