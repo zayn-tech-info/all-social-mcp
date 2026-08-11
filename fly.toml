@@ -16,7 +16,7 @@ primary_region = 'lhr'
   SOCIALMCP_ROOT = '/app'
 
 [[mounts]]
-  source = 'data'
+  source = 'socialmcp_data'
   destination = '/data'
 
 [http_service]
