@@ -970,7 +970,7 @@ describe("MCP tool service", () => {
     const scheduled = await schedulePostTool(context, {
       platforms: ["threads"],
       text: "Original caption",
-      mediaUrls: ["https://cdn.example/original.jpg"],
+      options: { mediaUrls: ["https://cdn.example/original.jpg"] },
       scheduledAt: futureIso(),
       connectedAccountId: accountId,
       confirm: true

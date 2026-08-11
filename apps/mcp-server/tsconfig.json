@@ -10,5 +10,6 @@
     { "path": "../../packages/database" },
     { "path": "../../packages/oauth" }
   ],
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
 }
