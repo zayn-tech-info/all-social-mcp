@@ -117,5 +117,4 @@ For stdio MCP servers, logs must not be written to stdout because stdout is rese
 
 ## License
 
-License has not been selected yet.
-
+This project is licensed under the MIT License. See the LICENSE file for details.
